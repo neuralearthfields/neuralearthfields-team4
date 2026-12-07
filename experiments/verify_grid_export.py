@@ -63,10 +63,12 @@ def run(args, config, log):
     score_archive(args, config, log, path)
 
 
-def score_archive(args, config, log, path, step=1):
+def score_archive(args, config, log, path, step=1, source_archive=None):
     onnx.checker.check_model(str(path))
     archive = log.directory / "submission.zip"
-    if getattr(args, "zopfli", False):
+    if source_archive is not None:
+        shutil.copyfile(source_archive, archive)
+    elif getattr(args, "zopfli", False):
         with archive.open("wb") as handle:
             subprocess.run(
                 ["pigz", "--zip", "-11", "-p", "2", "--no-time", "--stdout", path.name],
@@ -141,12 +143,15 @@ def record_repack(args, config, log):
 def main(reference):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--track", choices=("overfitter",), required=True)
-    parser.add_argument("--data", type=Path, required=True)
+    configured_data = os.environ.get("NEF_DATA_DIR")
+    parser.add_argument("--track", choices=("overfitter",), default="overfitter")
+    parser.add_argument("--data", type=Path, default=configured_data, required=not configured_data)
     parser.add_argument("--device", choices=("cuda",), default="cuda")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8192)
-    parser.add_argument("--repacked", type=Path)
+    source_type = parser.add_mutually_exclusive_group()
+    source_type.add_argument("--repacked", type=Path)
+    source_type.add_argument("--cpu-preview", action="store_true")
     args = parser.parse_args()
     source = json.loads((args.source / "config.json").read_text())
     if Path(source["data"]).resolve() != args.data.resolve():
@@ -154,6 +159,10 @@ def main(reference):
     if args.repacked:
         if source.get("track") != "overfitter" or source.get("split") != "full grid":
             parser.error("Choose an already verified full-grid archive")
+    elif args.cpu_preview:
+        proof = json.loads((args.source / "scores.json").read_text())
+        if proof.get("points") != 5_504_940 or proof.get("verification", {}).get("CPUExecutionProvider") != 0:
+            parser.error("Choose an archive with a completed zero-error CPU result")
     else:
         history = [json.loads(line) for line in (args.source / "metrics.jsonl").read_text().splitlines()]
         if source.get("weight_format") != "instant-additive-grid" or history[-1].get(
@@ -178,12 +187,21 @@ def main(reference):
             ["git", "-C", str(reference), "rev-parse", "HEAD"], text=True
         ).strip(),
     }
-    tag = "overfitter-hashgrid-repack" if args.repacked else f"overfitter-hashgrid-verify-q{source['bits']}"
+    if args.repacked:
+        tag = "overfitter-hashgrid-repack"
+    elif args.cpu_preview:
+        tag = "overfitter-hashgrid-verify-preview"
+    else:
+        tag = f"overfitter-hashgrid-verify-q{source['bits']}"
     log = RunLog(Path(os.environ["NEF_RUN_DIR"]), tag, config, "final/S", 1, upload=False)
     outcome = "failed"
     try:
         if args.repacked:
             record_repack(args, config, log)
+        elif args.cpu_preview:
+            path = log.directory / "model.onnx"
+            shutil.copyfile(args.source / "model.onnx", path)
+            score_archive(args, config, log, path, source_archive=args.source / "submission.zip")
         else:
             run(args, config, log)
         outcome = "completed"

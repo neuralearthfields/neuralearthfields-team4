@@ -9,7 +9,10 @@ import nef
 if __name__ == "__main__":
     reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"
     nef.__path__.insert(0, str(reference / "nef"))
-    if "--compact-index" in sys.argv:
+    if "--verify-grid" in sys.argv:
+        sys.argv.remove("--verify-grid")
+        from experiments.verify_grid_export import main
+    elif "--compact-index" in sys.argv:
         sys.argv.remove("--compact-index")
         from experiments.compact_grid_index import main
     elif "--polish" in sys.argv:
