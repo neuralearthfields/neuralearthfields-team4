@@ -72,7 +72,8 @@ class InstantGrid(nn.Module):
         self.interpolation = args.interpolation
         planar = self.space != "xyz"
         axes = 2 if planar else 3
-        cap = 1 << args.table_bits
+        caps = (1 << args.table_bits,) * (args.levels - args.fine_levels)
+        caps += (1 << (args.fine_table_bits or args.table_bits),) * args.fine_levels
         levels = [
             math.floor(
                 args.min_resolution
@@ -90,7 +91,7 @@ class InstantGrid(nn.Module):
             for row in resolutions
         ]
         counts = [math.prod(size) for size in bounds]
-        slots = tuple(min(cap, count) for count in counts)
+        slots = tuple(min(cap, count) for cap, count in zip(caps, counts, strict=True))
         strides = [
             tuple(math.prod(size[:axis]) for axis in range(axes)) for size in bounds
         ]
@@ -250,6 +251,8 @@ def main(reference):
     parser.add_argument("--device", choices=("cuda",), default="cuda")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--table-bits", type=int, default=20)
+    parser.add_argument("--fine-table-bits", type=int)
+    parser.add_argument("--fine-levels", type=int, default=0)
     parser.add_argument("--levels", type=int, default=16)
     parser.add_argument("--features", type=int, default=2)
     parser.add_argument("--bits", type=int, choices=(4, 8), default=4)
@@ -280,6 +283,13 @@ def main(reference):
         and args.aspect >= 1
     ):
         parser.error("Use increasing resolutions and at least two levels")
+    if not 1 <= args.table_bits <= 23 or not 0 <= args.fine_levels < args.levels:
+        parser.error("Use table capacities of 2**1 to 2**23 and retain a coarser level")
+    if (args.fine_table_bits is None) != (args.fine_levels == 0) or (
+        args.fine_table_bits is not None
+        and not 1 <= args.fine_table_bits <= 23
+    ):
+        parser.error("Specify both a valid fine table capacity and a fine level count")
     if not (0 < args.float_minutes < args.fit_minutes):
         parser.error("Allocate time for floating-point and quantized fitting")
     if not 0 <= args.coarse_int8 < args.levels or (args.bits == 8 and args.coarse_int8):
@@ -300,7 +310,13 @@ def main(reference):
         ).strip(),
     }
     signal.signal(signal.SIGTERM, interrupt)
-    prefix = f"overfitter-hashgrid-{args.space}-t{args.table_bits}-l{args.levels}-f{args.features}-q{args.bits}-s{args.seed}"
+    table_sizes = f"t{args.table_bits}"
+    if args.fine_levels:
+        table_sizes += f"-t{args.fine_table_bits}x{args.fine_levels}"
+    prefix = (
+        f"overfitter-hashgrid-{args.space}-{table_sizes}"
+        f"-l{args.levels}-f{args.features}-q{args.bits}-s{args.seed}"
+    )
     log = RunLog(
         Path(os.environ["NEF_RUN_DIR"]),
         prefix,
