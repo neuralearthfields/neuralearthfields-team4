@@ -1,0 +1,130 @@
+"""Score serialized probabilities from exact-start compression on both providers."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import numpy as np
+import onnx
+import torch
+from nef.data import load_worldcover
+from nef.export import load_session
+from nef.runs_log import RunLog
+from nef.score import scores
+
+from .implicit_overfitter import SIZE_LIMIT
+
+
+def predict_probabilities(path, data, device, args):
+    session = load_session(path, torch.device(device), args.threads)
+    provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
+    if session.get_providers()[0] != provider:
+        raise RuntimeError(f"ONNX Runtime did not initialize {provider}")
+    session.disable_fallback()
+    predictions = []
+    negative = 0
+    probability_error = 0.0
+    for batch in data.coords.split(args.batch_size):
+        probabilities = session.run(["logits"], {"coords": batch.numpy()})[0]
+        if probabilities.shape != (len(batch), 11) or not np.isfinite(probabilities).all():
+            raise ValueError(f"Invalid class probabilities from {provider}")
+        negative += int((probabilities < 0).sum())
+        probability_error = max(
+            probability_error, np.abs(probabilities.sum(1) - 1).max().item()
+        )
+        predictions.append(torch.from_numpy(probabilities.argmax(1)))
+    if negative or probability_error > 1e-5:
+        raise ValueError(f"Invalid probability normalization from {provider}")
+    return provider, torch.cat(predictions), probability_error
+
+
+def run(args, config, log):
+    torch.set_num_threads(args.threads)
+    source = args.source / "model.onnx"
+    graph = onnx.load(source, load_external_data=False)
+    if graph.functions or graph.training_info or any(
+        node.domain not in ("", "ai.onnx") for node in graph.graph.node
+    ):
+        raise ValueError("An ONNX archive must contain only standard inference operators")
+    if any(item.data_location == onnx.TensorProto.EXTERNAL for item in graph.graph.initializer):
+        raise ValueError("Expected a self-contained ONNX export")
+    onnx.helper.set_model_props(graph, {
+        "git_commit": config["source_code_revision"],
+        "verification_git_commit": config["code_revision"],
+        "source_onnx_sha256": config["source_sha256"],
+    })
+    path = log.directory / "model.onnx"
+    onnx.save(graph, path)
+    onnx.checker.check_model(str(path))
+    archive = log.directory / "submission.zip"
+    with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as package:
+        package.write(path, path.name)
+    with ZipFile(archive) as package:
+        if package.read(path.name) != path.read_bytes():
+            raise ValueError("The archived ONNX differs from the model being verified")
+    data = load_worldcover(args.data, "train")
+    verification = {}
+    normalization = {}
+    for device in ("cuda", "cpu"):
+        provider, predicted, error = predict_probabilities(path, data, device, args)
+        if device == "cuda":
+            metrics = scores(log.directory, predicted, data.targets, None)
+        verification[provider] = int((predicted != data.targets).sum())
+        normalization[provider] = error
+        print(f"{provider}: E={verification[provider]:,} on all {len(data):,} points", flush=True)
+    log.save_json("scores.json", {
+        "metrics": metrics,
+        "verification": verification,
+        "maximum_probability_sum_error": normalization,
+        "points": len(data),
+        "zip_bytes": archive.stat().st_size,
+        "code_revision": config["source_code_revision"],
+        "verification_code_revision": config["code_revision"],
+        "verified_exact_fit_below_limit": (
+            not any(verification.values()) and archive.stat().st_size < SIZE_LIMIT
+        ),
+    })
+    log.log(metrics, 1)
+
+
+def main(reference):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--track", choices=("overfitter",), required=True)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--device", choices=("cuda",), default="cuda")
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=8192)
+    args = parser.parse_args()
+    source = json.loads((args.source / "config.json").read_text())
+    history = [json.loads(line) for line in (args.source / "metrics.jsonl").read_text().splitlines()]
+    if source.get("weight_format") != "instant-additive-grid" or history[-1].get(
+        "restore/errors_or_ties"
+    ) != 0 or Path(source["data"]).resolve() != args.data.resolve():
+        parser.error("Choose a zero-error exact-start export from the same training grid")
+    with (args.source / "model.onnx").open("rb") as exported:
+        checksum = hashlib.file_digest(exported, "sha256").hexdigest()
+    config = {
+        "source_run": args.source.name,
+        "source_code_revision": source["code_revision"],
+        "source_sha256": checksum,
+        "data": str(args.data.resolve()),
+        "code_revision": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        ).strip(),
+        "reference_revision": subprocess.check_output(
+            ["git", "-C", str(reference), "rev-parse", "HEAD"], text=True
+        ).strip(),
+    }
+    tag = f"overfitter-hashgrid-verify-q{source['bits']}"
+    log = RunLog(Path(os.environ["NEF_RUN_DIR"]), tag, config, "final/S", 1, upload=False)
+    outcome = "failed"
+    try:
+        run(args, config, log)
+        outcome = "completed"
+    finally:
+        log.finish(outcome)
