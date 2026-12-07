@@ -47,6 +47,10 @@ def load_base(source, saved, device):
     head = decoder(grid.out_features, args.width, args.depth)
     base = nn.Sequential(grid, head).to(device)
     state = torch.load(source / "best.pt", map_location=device, weights_only=True)
+    limits = state["0.table.limits"].expand_as(grid.table.limits)
+    if not torch.equal(limits, grid.table.limits):
+        raise ValueError("The checkpoint's per-level limits differ from its configuration")
+    state["0.table.limits"] = limits
     base.load_state_dict(state)
     codes = grid.table.int8()
     grid.table = IntegerRows(codes, grid.table.scale)
