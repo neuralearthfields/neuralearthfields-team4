@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ._data import NUM_CLASSES, WorldCoverDataset
-from .implicit_overfitter import PackedWeight, quantize, score_export
+from .implicit_overfitter import CoordinateField, PackedWeight, quantize, score_export
 
 
 class ParallelLinear(nn.Module):
@@ -90,6 +90,34 @@ class RegionalField(nn.Module):
         )
 
 
+class ResidualField(nn.Module):
+    def __init__(self, base, residual):
+        super().__init__()
+        self.base = base
+        self.residual = residual
+
+    def forward(self, coords):
+        return (self.base.logits(coords) + self.residual.logits(coords)).softmax(dim=1)
+
+    def pack(self):
+        self.base.pack()
+        self.residual.pack()
+
+
+def load_base(checkpoint, precision, device):
+    settings = json.loads(checkpoint.with_name("config.json").read_text())
+    base = CoordinateField(
+        settings["frequencies"],
+        settings["width"],
+        settings["depth"],
+        settings["max_frequency"],
+        settings["activation"],
+        precision,
+    )
+    base.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    return base.to(device).eval().requires_grad_(False)
+
+
 @torch.no_grad()
 def point_groups(model, xyz):
     indices = []
@@ -104,8 +132,9 @@ def point_groups(model, xyz):
 
 
 @torch.inference_mode()
-def scan_regions(model, xyz, labels, points, ranges, batch_size):
+def scan_regions(model, xyz, labels, points, ranges, batch_size, base_logits=None):
     scores = xyz.new_zeros((len(xyz), NUM_CLASSES))
+    total_weight = xyz.new_zeros((len(xyz), 1)) if base_logits is not None else None
     for expert, (start, count) in enumerate(ranges):
         center = model.centers[expert : expert + 1]
         for rows in points[start : start + count].split(batch_size):
@@ -117,6 +146,10 @@ def scan_regions(model, xyz, labels, points, ranges, batch_size):
                 coords[None, :, :], center, slice(expert, expert + 1)
             )[0]
             scores.index_add_(0, rows, weight * logits)
+            if total_weight is not None:
+                total_weight.index_add_(0, rows, weight)
+    if total_weight is not None:
+        scores.addcmul_(base_logits, total_weight)
     return scores.argmax(dim=1) != labels
 
 
@@ -158,6 +191,15 @@ def run_regional(args):
     model = RegionalField(
         args.experts, args.frequencies, args.width, args.max_frequency, args.precision
     ).to(device)
+    candidate = model
+    base_logits = None
+    if args.base_checkpoint:
+        base = load_base(args.base_checkpoint, args.base_precision, device)
+        candidate = ResidualField(base, model)
+        with torch.no_grad():
+            base_logits = torch.cat(
+                [base.logits(batch) for batch in coords.split(8192)]
+            )
     if args.resume:
         model.load_state_dict(
             torch.load(args.resume, map_location=device, weights_only=True)
@@ -182,7 +224,9 @@ def run_regional(args):
             args.fit_minutes and monotonic() - started >= 60 * args.fit_minutes
         )
         if step % args.scan_every == 0 or finished:
-            incorrect = scan_regions(model, xyz, labels, points, ranges, 8192)
+            incorrect = scan_regions(
+                model, xyz, labels, points, ranges, 8192, base_logits
+            )
             errors = int(incorrect.sum())
             hard, hard_offsets, hard_counts = hard_examples(
                 points, offsets, counts, incorrect
@@ -199,7 +243,7 @@ def run_regional(args):
             if (
                 not errors
                 and not args.train_limit
-                and score_export(model, args, revision, train, require_exact=True)
+                and score_export(candidate, args, revision, train, require_exact=True)
             ):
                 return
         if finished:
@@ -221,6 +265,8 @@ def run_regional(args):
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
             logits = model.features(xyz[rows], model.centers[experts], experts)
+            if base_logits is not None:
+                logits = logits + base_logits[rows]
             loss = F.cross_entropy(logits.flatten(0, 1), labels[rows].flatten())
         loss.backward()
         optimizer.step()
@@ -229,4 +275,4 @@ def run_regional(args):
         model.load_state_dict(
             torch.load(args.output / "best.pt", map_location=device, weights_only=True)
         )
-        score_export(model, args, revision, train, require_exact=False)
+        score_export(candidate, args, revision, train, require_exact=False)
