@@ -22,7 +22,7 @@ TARGET_MARGIN = 0.1
 
 
 def quantize(weight):
-    scale = weight.detach().abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127
+    scale = weight.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127
     codes = (weight / scale).round().clamp(-127, 127)
     return codes, scale
 
@@ -73,6 +73,9 @@ class CoordinateField(nn.Module):
     def forward(self, coords):
         return self.logits(coords).softmax(dim=1)
 
+    def pack(self):
+        self.layers = nn.ModuleList(PackedLinear(layer) for layer in self.layers)
+
 
 @torch.inference_mode()
 def scan(model, coords, labels, batch_size):
@@ -91,7 +94,7 @@ def scan(model, coords, labels, batch_size):
 
 def export(model, directory, revision):
     model = deepcopy(model).cpu().eval()
-    model.layers = nn.ModuleList(PackedLinear(layer) for layer in model.layers)
+    model.pack()
     model_path = directory / "model.onnx"
     torch.onnx.export(
         model,

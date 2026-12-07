@@ -5,12 +5,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from experiments._regional_field import run_regional
 from experiments.implicit_overfitter import build_parser, run
 
 
 def main():
     parser = build_parser()
     parser.add_argument("--track", choices=("overfitter",), required=True)
+    parser.add_argument("--experts", type=int, default=0)
     args = parser.parse_args()
     if args.output is not None or args.train_limit:
         parser.error(
@@ -21,7 +23,10 @@ def main():
         Path(os.environ["NEF_RUN_DIR"])
         / f"overfitter-int8-coordinate-{stamp}-{uuid4().hex[:8]}"
     )
-    run(args)
+    if args.experts:
+        run_regional(args)
+    else:
+        run(args)
 
 
 if __name__ == "__main__":
