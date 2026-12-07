@@ -22,6 +22,7 @@ from nef.refine import class_margin, margins
 from nef.runs_log import RunLog
 from nef.sparse_table import IntegerRows, SparseTable
 
+from .compact_grid_index import compact_index, store_half
 from .instant_additive import ResidualField, SelectiveRows
 from .instant_grid import InstantGrid, MixedLevelRows
 from .instant_recovery import restore_rows
@@ -328,6 +329,12 @@ def run(args, config, layout, log):
     export_onnx(nn.Sequential(model, nn.Softmax(dim=1)), log.directory, False)
     path = log.directory / "model.onnx"
     graph = onnx.load(path)
+    if args.compact_indexes:
+        count, saved = compact_index(graph)
+        print(f"Regenerated {count} index arrays, omitting {saved:,} raw bytes", flush=True)
+    if args.half_residual or args.half_decoder:
+        count = store_half(graph, args.half_residual, args.half_decoder)
+        print(f"Stored {count} learned weight tensors in FP16 with FP32 arithmetic", flush=True)
     onnx.helper.set_model_props(graph, {"git_commit": config["code_revision"], "source_onnx_sha256": config["source_sha256"]})
     onnx.save(graph, path)
     score_archive(args, config, log, path, step)
@@ -339,11 +346,16 @@ def main(reference):
     parser.add_argument("--layout", type=Path, required=True)
     parser.add_argument("--track", choices=("overfitter",), required=True)
     parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--device", choices=("cuda",), default="cuda")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--cpu-only", action="store_true")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--bits", type=int, choices=(0, 4, 5, 6, 7), default=5)
-    parser.add_argument("--residual-bits", type=int, choices=(0, 5, 6, 7, 8), default=0)
+    parser.add_argument("--residual-bits", type=int, choices=(0, 4, 5, 6, 7, 8), default=0)
+    parser.add_argument("--compact-indexes", action="store_true")
+    parser.add_argument("--half-residual", action="store_true")
+    parser.add_argument("--half-decoder", action="store_true")
+    parser.add_argument("--zopfli", action="store_true")
     parser.add_argument("--keep-coarse", type=int, default=6)
     parser.add_argument("--stride", type=int, choices=(2, 4, 8, 16), default=8)
     parser.add_argument("--margin", type=float, default=0.045)
@@ -360,6 +372,8 @@ def main(reference):
     if not ((args.bits or args.residual_bits) and 0 <= args.keep_coarse < 12
             and 0 <= args.drop < 1 and args.margin > 0 and args.sweeps > 1):
         parser.error("Use a valid coarse level count, pruning fraction and recovery budget")
+    if args.cpu_only != (args.device == "cpu"):
+        parser.error("CPU-only verification requires a CPU fitting run")
     checksum = hashlib.sha256((args.source / "model.onnx").read_bytes()).hexdigest()
     if checksum != source.get("source_onnx_sha256"):
         parser.error("The starting ONNX differs from its verified bytes")
