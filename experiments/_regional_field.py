@@ -44,7 +44,9 @@ def unit_sphere(coords):
 
 
 class RegionalField(nn.Module):
-    def __init__(self, experts, bands, width, max_frequency, precision="int8"):
+    def __init__(
+        self, experts, bands, width, max_frequency, precision="int8", cap_factor=3.9
+    ):
         super().__init__()
         z = 1 - (2 * torch.arange(experts, dtype=torch.float32) + 1) / experts
         longitude = torch.arange(experts) * (math.pi * (3 - math.sqrt(5)))
@@ -52,7 +54,7 @@ class RegionalField(nn.Module):
         self.register_buffer(
             "centers", torch.stack((r * longitude.cos(), r * longitude.sin(), z), 1)
         )
-        self.radius = 3.9 / math.sqrt(experts)
+        self.radius = cap_factor / math.sqrt(experts)
         self.support_cosine = math.cos(self.radius)
         scales = torch.linspace(0, max_frequency, bands).exp2()
         self.register_buffer("projection", torch.randn(3, bands) * scales)
@@ -80,6 +82,14 @@ class RegionalField(nn.Module):
         return (scores * gates[:, :, None]).sum(dim=0) / gates.sum(dim=0).clamp_min(
             1e-12
         )[:, None]
+
+    def joint_logits(self, xyz):
+        gates = (xyz @ self.centers.T - self.support_cosine).clamp_min(0).square()
+        rows, experts = gates.nonzero(as_tuple=True)
+        local = self.features(xyz[rows, None, :], self.centers[experts], experts)[:, 0]
+        weighted = local * gates[rows, experts, None]
+        scores = xyz.new_zeros((len(xyz), NUM_CLASSES)).index_add(0, rows, weighted)
+        return scores / gates.sum(dim=1).clamp_min(1e-12)[:, None]
 
     def forward(self, coords):
         return self.logits(coords).softmax(dim=1)
@@ -123,6 +133,8 @@ def point_groups(model, xyz):
     indices = []
     for offset in range(0, len(xyz), 65_536):
         nearby = xyz[offset : offset + 65_536] @ model.centers.T > model.support_cosine
+        if not nearby.any(dim=1).all():
+            raise ValueError("The sphere caps leave some training points uncovered")
         point, expert = nearby.nonzero(as_tuple=True)
         indices.append(torch.stack((expert, point + offset)))
     experts, points = torch.cat(indices, dim=1)
@@ -189,7 +201,12 @@ def run_regional(args):
     labels = train.targets.to(device)
     xyz = unit_sphere(coords)
     model = RegionalField(
-        args.experts, args.frequencies, args.width, args.max_frequency, args.precision
+        args.experts,
+        args.frequencies,
+        args.width,
+        args.max_frequency,
+        args.precision,
+        args.cap_factor,
     ).to(device)
     candidate = model
     base_logits = None
@@ -231,6 +248,7 @@ def run_regional(args):
             hard, hard_offsets, hard_counts = hard_examples(
                 points, offsets, counts, incorrect
             )
+            mistakes = incorrect.nonzero().flatten()
             print(
                 f"Step {step:,}: E={errors:,}, elapsed={monotonic() - started:.0f}s",
                 flush=True,
@@ -248,6 +266,21 @@ def run_regional(args):
                 return
         if finished:
             break
+        if args.joint_after and step >= args.joint_after:
+            batch = args.joint_batch_size
+            hard_count = batch // 2 if len(mistakes) else 0
+            indices = torch.randint(len(labels), (batch - hard_count,), device=device)
+            if hard_count:
+                focus = torch.randint(len(mistakes), (hard_count,), device=device)
+                indices = torch.cat((indices, mistakes[focus]))
+            optimizer.zero_grad(set_to_none=True)
+            predictions = model.joint_logits(xyz[indices])
+            if base_logits is not None:
+                predictions = predictions + base_logits[indices]
+            loss = F.cross_entropy(predictions, labels[indices])
+            loss.backward()
+            optimizer.step()
+            continue
         experts = live[torch.randperm(len(live), device=device)[:group_size]]
         samples = torch.rand(group_size, local_batch_size, device=device)
         rows = points[offsets[experts, None] + (samples * counts[experts, None]).long()]

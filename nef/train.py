@@ -13,6 +13,9 @@ def main():
     parser = build_parser()
     parser.add_argument("--track", choices=("overfitter",), required=True)
     parser.add_argument("--experts", type=int, default=0)
+    parser.add_argument("--cap-factor", type=float, default=3.9)
+    parser.add_argument("--joint-after", type=int, default=0)
+    parser.add_argument("--joint-batch-size", type=int, default=512)
     parser.add_argument("--base-checkpoint", type=Path)
     parser.add_argument(
         "--base-precision", choices=("int8", "int4", "ternary"), default="int4"
