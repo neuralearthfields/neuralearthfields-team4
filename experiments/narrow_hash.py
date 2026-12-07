@@ -176,6 +176,9 @@ def train_field(model, coords, labels, args, log, checkpoint):
         if not grid.table.quantized and (elapsed >= args.float_minutes or finished):
             if checkpoint.exists():
                 model.load_state_dict(torch.load(checkpoint, weights_only=True))
+                if getattr(args, "save_float", False):
+                    shutil.copyfile(checkpoint, checkpoint.with_name("float.pt"))
+                    log.config["float_checkpoint_errors_or_ties"] = best[0]
             if 0 < args.low_channels < args.features:
                 orders = choose_low_precision_channels(model)
                 log.config["low_precision_channels_by_level"] = [

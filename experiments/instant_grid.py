@@ -272,7 +272,12 @@ def fit(args, config, log):
         )
         saved = args.resume_config
         previous_precision = (saved["bits"], saved.get("coarse_int8", 0))
-        if previous_precision == (args.bits, args.coarse_int8) and not args.float_minutes:
+        resume_quantized = (
+            saved.get("checkpoint_quantized", True)
+            and previous_precision == (args.bits, args.coarse_int8)
+            and not args.float_minutes
+        )
+        if resume_quantized:
             model.load_state_dict(state)
             grid.table.quantized = True
         else:
@@ -291,6 +296,12 @@ def fit(args, config, log):
             checkpoint,
         )
         shutil.copyfile(checkpoint, log.directory / "best.pt")
+        if checkpoint.with_name("float.pt").exists():
+            floating = log.directory / "floating"
+            floating.mkdir()
+            shutil.copyfile(checkpoint.with_name("float.pt"), floating / "best.pt")
+            log.save_json("floating/config.json", config | {"checkpoint_quantized": False})
+    log.save_json("config.json", config)
     codes = grid.table.int8().cpu()
     active = int(codes.ne(0).any(1).sum())
     log.log({"train/packed_nonzero_rows": active}, step)
@@ -341,6 +352,7 @@ def main(reference):
     parser.add_argument("--quantization-ramp", type=float, default=0)
     parser.add_argument("--rate-weight", type=float, default=0)
     parser.add_argument("--resume-grid", type=Path)
+    parser.add_argument("--save-float", action="store_true")
     parser.add_argument("--steps", type=int, default=1_000_000)
     parser.add_argument("--scan-every", type=int, default=2000)
     parser.add_argument("--margin", type=float, default=0.08)
