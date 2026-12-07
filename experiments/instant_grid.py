@@ -14,6 +14,7 @@ import torch
 from nef.data import load_worldcover
 from nef.models import decoder
 from nef.runs_log import RunLog
+from nef.sparse_table import SparseTable
 from torch import nn
 
 from nef.train import interrupt
@@ -23,12 +24,16 @@ from .narrow_hash import PackedChannels, SharedWeights, score_model, train_field
 
 
 class InstantWeights(SharedWeights):
-    def __init__(self, embedding, dimensions, low_channels):
+    def __init__(self, embedding, dimensions, low_channels, coarse_int8):
         support = torch.ones(
             len(embedding.weight), dtype=torch.bool, device=embedding.weight.device
         )
         super().__init__(embedding, support, len(dimensions), low_channels)
         self.dimensions = dimensions
+        self.coarse_int8 = coarse_int8
+        limits = self.limits[None, None, :].repeat(len(dimensions), 1, 1)
+        limits[:coarse_int8] = 127
+        self.limits = limits
 
     @torch.no_grad()
     def prepare_quantization(self):
@@ -37,11 +42,11 @@ class InstantWeights(SharedWeights):
             if not len(used):
                 continue
             bounds = used.amax(0)
-            if self.low_channels:
+            if self.low_channels and index >= self.coarse_int8:
                 bounds[: self.low_channels] = torch.quantile(
                     used[:, : self.low_channels], 0.997, dim=0
                 )
-            self.scale[index, 0].copy_(bounds.clamp_min(1e-8) / self.limits)
+            self.scale[index, 0].copy_(bounds.clamp_min(1e-8) / self.limits[index, 0])
         self.quantized = True
 
     @torch.no_grad()
@@ -50,7 +55,7 @@ class InstantWeights(SharedWeights):
             [
                 (rows / self.scale[index])
                 .round()
-                .clamp(-self.limits, self.limits)
+                .clamp(-self.limits[index], self.limits[index])
                 .to(torch.int8)
                 for index, rows in enumerate(self.weight.split(self.dimensions))
             ]
@@ -113,7 +118,9 @@ class InstantGrid(nn.Module):
         self.out_features = args.levels * args.features + 3 * self.coordinate_skip
         embedding = nn.Embedding(sum(slots), args.features, device=device)
         nn.init.zeros_(embedding.weight)
-        self.table = InstantWeights(embedding, slots, args.low_channels)
+        self.table = InstantWeights(
+            embedding, slots, args.low_channels, args.coarse_int8
+        )
 
     def linear_index(self, vertices):
         components = (vertices * self.strides).unbind(dim=-1)
@@ -164,6 +171,37 @@ class InstantGrid(nn.Module):
         return features
 
 
+class MixedLevelRows(nn.Module):
+    """Keep 8-bit coarse levels and packed 4-bit fine levels in one row index."""
+
+    def __init__(self, codes, scale, boundary):
+        super().__init__()
+        self.boundary = boundary
+        self.width = codes.shape[1]
+        self.address = SparseTable(codes, scale, bitmap=True, stride=4)
+        self.coarse_rows = int(codes[:boundary].ne(0).any(1).sum())
+        values = self.address.values
+        self.register_buffer("coarse", values[: self.coarse_rows + 1])
+        retained = torch.cat((values[:1], values[self.coarse_rows + 1 :]))
+        digits = torch.nn.functional.pad(
+            retained.int() + 7, (0, self.width % 2), value=7
+        )
+        pairs = digits.unflatten(-1, (-1, 2))
+        self.register_buffer("fine", (pairs[..., 0] + 16 * pairs[..., 1]).byte())
+        self.register_buffer("divisors", torch.tensor([1, 16], dtype=torch.int32))
+
+    def rows(self, keys):
+        index = self.address.index(keys)
+        high = self.coarse[index.clamp_max(self.coarse_rows)].int()
+        packed = self.fine[(index - self.coarse_rows).clamp(0, len(self.fine) - 1)]
+        digits = (packed.int().unsqueeze(-1) // self.divisors) % 16
+        low = digits.flatten(-2)[..., : self.width] - 7
+        return torch.where((keys < self.boundary).unsqueeze(-1), high, low)
+
+    def forward(self, keys):
+        return self.rows(keys).float() * self.address.scale
+
+
 def fit(args, config, log):
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
@@ -189,7 +227,13 @@ def fit(args, config, log):
     codes = grid.table.int8().cpu()
     active = int(codes.ne(0).any(1).sum())
     log.log({"train/packed_nonzero_rows": active}, step)
-    packed = PackedChannels(codes, grid.table.scale.cpu(), args.low_channels).to(device)
+    if args.coarse_int8:
+        boundary = int(grid.offsets.flatten()[args.coarse_int8])
+        packed = MixedLevelRows(codes, grid.table.scale.cpu(), boundary).to(device)
+    else:
+        packed = PackedChannels(codes, grid.table.scale.cpu(), args.low_channels).to(
+            device
+        )
     for keys in torch.arange(len(codes)).split(131072):
         if not torch.equal(
             packed.rows(keys.to(device)).cpu().to(torch.int8), codes[keys]
@@ -209,6 +253,7 @@ def main(reference):
     parser.add_argument("--levels", type=int, default=16)
     parser.add_argument("--features", type=int, default=2)
     parser.add_argument("--bits", type=int, choices=(4, 8), default=4)
+    parser.add_argument("--coarse-int8", type=int, default=0)
     parser.add_argument(
         "--space", choices=("xyz", "lonlat", "equalarea"), default="xyz"
     )
@@ -237,6 +282,10 @@ def main(reference):
         parser.error("Use increasing resolutions and at least two levels")
     if not (0 < args.float_minutes < args.fit_minutes):
         parser.error("Allocate time for floating-point and quantized fitting")
+    if not 0 <= args.coarse_int8 < args.levels or (args.bits == 8 and args.coarse_int8):
+        parser.error(
+            "Reserve a proper subset of coarse levels at INT8 on a four-bit grid"
+        )
     args.low_channels = args.features if args.bits == 4 else 0
     config = {
         **vars(args),
