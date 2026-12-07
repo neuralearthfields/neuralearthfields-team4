@@ -12,6 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import numpy as np
 import onnx
 import torch
+import torch.nn.functional as F
 from nef.data import load_worldcover
 from nef.export import export_model
 from nef.models.hash_grid import HashConfig
@@ -258,6 +259,105 @@ class ResidualRows(nn.Module):
         return self.rows(keys).float() * self.address.scale
 
 
+class ResidualReadout(nn.Module):
+    def __init__(self, base, inputs, width):
+        super().__init__()
+        self.base = base
+        self.residual = nn.Sequential(
+            nn.Linear(inputs, width), nn.SiLU(), nn.Linear(width, 11)
+        )
+        nn.init.zeros_(self.residual[-1].weight)
+        nn.init.zeros_(self.residual[-1].bias)
+
+    def forward(self, features):
+        return self.base(features) + self.residual(features)
+
+
+@torch.no_grad()
+def feature_margins(readout, features, labels):
+    return torch.cat(
+        [
+            class_margin(readout(rows), targets)
+            for rows, targets in zip(
+                features.split(32768), labels.split(32768), strict=True
+            )
+        ]
+    )
+
+
+def improve_readout(model, original, coords, labels, args, log):
+    grid, base = model
+    with torch.no_grad():
+        approximate = torch.cat([grid(rows) for rows in coords.split(16384)])
+        reduced = grid.table.codes.clone()
+        grid.table.codes.copy_(original)
+        anchor = torch.cat([grid(rows) for rows in coords.split(16384)])
+        grid.table.codes.copy_(reduced)
+    readout = ResidualReadout(base, approximate.shape[1], args.readout_width).to(
+        coords.device
+    )
+    optimizer = torch.optim.AdamW(
+        readout.residual.parameters(), lr=3e-4, weight_decay=0
+    )
+    best_state = None
+    fewest = len(labels) + 1
+    for step in range(args.readout_updates + 1):
+        if step % 250 == 0 or step == args.readout_updates:
+            gap = feature_margins(readout, approximate, labels)
+            anchor_gap = feature_margins(readout, anchor, labels)
+            low = (gap < args.margin).nonzero().flatten()
+            weak_anchor = anchor_gap.topk(min(4096, len(labels)), largest=False).indices
+            violations = int((anchor_gap <= 0).sum())
+            log.log(
+                {
+                    "train/compressed_low_margin": len(low),
+                    "train/anchor_errors_or_ties": violations,
+                },
+                args.code_updates + step,
+            )
+            if violations == 0 and len(low) < fewest:
+                fewest = len(low)
+                best_state = (
+                    {
+                        key: value.detach().clone()
+                        for key, value in readout.residual.state_dict().items()
+                    }
+                    if step
+                    else None
+                )
+            if not len(low) and not violations:
+                break
+        if step == args.readout_updates:
+            break
+        uniform = torch.randint(len(labels), (3072,), device=coords.device)
+        work = uniform
+        if len(low):
+            hard = low[torch.randint(len(low), (1024,), device=coords.device)]
+            work = torch.cat((uniform, hard))
+        anchor_rows = torch.cat(
+            (
+                work,
+                weak_anchor[
+                    torch.randint(len(weak_anchor), (512,), device=coords.device)
+                ],
+            )
+        )
+        compressed_loss = F.relu(
+            args.margin - class_margin(readout(approximate[work]), labels[work])
+        ).mean()
+        anchor_loss = F.relu(
+            args.margin
+            - class_margin(readout(anchor[anchor_rows]), labels[anchor_rows])
+        ).mean()
+        optimizer.zero_grad(set_to_none=True)
+        (compressed_loss + 3 * anchor_loss).backward()
+        optimizer.step()
+    if best_state is not None:
+        readout.residual.load_state_dict(best_state)
+        model[1] = readout.eval().requires_grad_(False)
+    return step
+
+
 def fit(args, config, log):
     torch.manual_seed(args.seed)
     torch.set_num_threads(4)
@@ -315,6 +415,11 @@ def fit(args, config, log):
             )
     table.codes.copy_(best_codes)
     detail_ids.copy_(best_ids)
+    readout_steps = (
+        improve_readout(model, original, coords, labels, args, log)
+        if args.readout_updates
+        else 0
+    )
     for step in range(args.rounds + 1):
         gap = margins(model, coords, labels, 16384)
         low = (gap < target).nonzero().flatten()
@@ -324,7 +429,7 @@ def fit(args, config, log):
                 "train/errors_or_ties": int((gap <= 0).sum()),
                 "train/high_precision_groups": int(precise.sum()),
             },
-            args.code_updates + step,
+            args.code_updates + readout_steps + step,
         )
         if not len(low):
             break
@@ -385,7 +490,7 @@ def fit(args, config, log):
             and archive.stat().st_size < SIZE_LIMIT,
         },
     )
-    log.log(metrics, args.code_updates + step)
+    log.log(metrics, args.code_updates + readout_steps + step)
 
 
 def main(reference):
@@ -395,6 +500,8 @@ def main(reference):
     parser.add_argument("--detail-bits", choices=(4, 6, 8), type=int, default=4)
     parser.add_argument("--metric", choices=("euclidean", "decoder"), default="decoder")
     parser.add_argument("--code-updates", type=int, default=18)
+    parser.add_argument("--readout-updates", type=int, default=0)
+    parser.add_argument("--readout-width", type=int, default=256)
     parser.add_argument("--rounds", type=int, default=130)
     parser.add_argument("--exhaustive-after", type=int, default=110)
     parser.add_argument("--stride", choices=(4, 8, 16), type=int, default=16)
@@ -441,7 +548,7 @@ def main(reference):
         tag,
         config,
         "final/S",
-        args.code_updates + args.rounds,
+        args.code_updates + args.readout_updates + args.rounds,
         upload=False,
     )
     outcome = "failed"
