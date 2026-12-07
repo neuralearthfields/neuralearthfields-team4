@@ -169,7 +169,21 @@ class PackedLinear(PackedWeight):
         return F.linear(features, self.weight(), self.bias)
 
 
-class CoordinateField(nn.Module):
+def sphere_coordinates(coords):
+    lon, lat = (coords * (torch.pi / 180)).unbind(dim=1)
+    radius = lat.cos()
+    return torch.stack((radius * lon.cos(), radius * lon.sin(), lat.sin()), dim=1)
+
+
+class PackedCoordinateModel(nn.Module):
+    def forward(self, coords):
+        return self.logits(coords).softmax(dim=1)
+
+    def pack(self):
+        self.layers = nn.ModuleList(PackedLinear(layer) for layer in self.layers)
+
+
+class CoordinateField(PackedCoordinateModel):
     def __init__(
         self, frequencies, width, depth, max_frequency, activation, precision="int8"
     ):
@@ -186,9 +200,7 @@ class CoordinateField(nn.Module):
         self.activation = activation
 
     def logits(self, coords):
-        lon, lat = (coords * (torch.pi / 180)).unbind(dim=1)
-        radius = lat.cos()
-        xyz = torch.stack((radius * lon.cos(), radius * lon.sin(), lat.sin()), dim=1)
+        xyz = sphere_coordinates(coords)
         with torch.autocast(coords.device.type, enabled=False):
             phase = xyz @ self.projection
         features = torch.cat((xyz, phase.sin(), phase.cos()), dim=1)
@@ -197,11 +209,48 @@ class CoordinateField(nn.Module):
             features = features.sin() if self.activation == "sine" else F.silu(features)
         return self.layers[-1](features)
 
-    def forward(self, coords):
-        return self.logits(coords).softmax(dim=1)
 
-    def pack(self):
-        self.layers = nn.ModuleList(PackedLinear(layer) for layer in self.layers)
+class MultiplicativeField(PackedCoordinateModel):
+    """Apply learned Fourier or Gabor coordinate filters at every hidden layer."""
+
+    def __init__(self, width, depth, max_frequency, precision, envelope):
+        super().__init__()
+        bands = torch.linspace(0, max_frequency, width).exp2() / depth**0.5
+        self.projection = nn.Parameter(torch.randn(depth, 3, width) * bands)
+        self.phase = nn.Parameter(
+            torch.empty(depth, width).uniform_(-torch.pi, torch.pi)
+        )
+        if envelope:
+            centers = F.normalize(torch.randn(depth, width, 3), dim=-1).transpose(1, 2)
+            self.centers = nn.Parameter(centers)
+            self.log_concentration = nn.Parameter(
+                torch.full((depth, width), math.log(4))
+            )
+        else:
+            self.centers = None
+        self.layers = nn.ModuleList(
+            [QuantizedLinear(width, width) for _ in range(depth - 1)]
+            + [QuantizedLinear(width, NUM_CLASSES)]
+        )
+        for layer in self.layers:
+            set_precision(layer, precision)
+
+    def logits(self, coords):
+        xyz = sphere_coordinates(coords)
+        with torch.autocast(coords.device.type, enabled=False):
+            filters = (
+                xyz @ self.projection + self.phase[:, None, :]
+            ).sin() * math.sqrt(2)
+            if self.centers is not None:
+                similarity = xyz @ F.normalize(self.centers, dim=1)
+                damping = (similarity - 1).clamp_max(0) * self.log_concentration.exp()[
+                    :, None, :
+                ]
+                filters = filters * damping.exp()
+        features = filters[0]
+        for index, layer in enumerate(self.layers[:-1], start=1):
+            features = layer(features) * filters[index] + 0.5 * features
+        return self.layers[-1](features)
 
 
 @torch.inference_mode()
@@ -349,21 +398,38 @@ def run(args):
         train.targets = train.targets[: args.train_limit]
     coords = train.coords.to(device)
     labels = train.targets.to(device)
-    model = CoordinateField(
-        args.frequencies,
-        args.width,
-        args.depth,
-        args.max_frequency,
-        args.activation,
-        args.precision,
-    ).to(device)
+    if args.architecture == "fourier":
+        model = CoordinateField(
+            args.frequencies,
+            args.width,
+            args.depth,
+            args.max_frequency,
+            args.activation,
+            args.precision,
+        )
+    else:
+        model = MultiplicativeField(
+            args.width,
+            args.depth,
+            args.max_frequency,
+            args.precision,
+            args.architecture == "gabor",
+        )
+    model.to(device)
     pruning = GradualPruning(model, args)
     if args.resume:
         load_weights(model, args.resume, device)
     optimizer = torch.optim.AdamW(
         [
             {"params": model.layers.parameters()},
-            {"params": [model.projection], "lr": args.lr * 0.1},
+            {
+                "params": [
+                    param
+                    for name, param in model.named_parameters()
+                    if not name.startswith("layers.")
+                ],
+                "lr": args.lr * 0.1,
+            },
         ],
         lr=args.lr,
         weight_decay=0,
@@ -424,6 +490,11 @@ def build_parser():
         "--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "4"))
     )
     parser.add_argument("--activation", choices=("silu", "sine"), default="silu")
+    parser.add_argument(
+        "--architecture",
+        choices=("fourier", "multiplicative", "gabor"),
+        default="fourier",
+    )
     parser.add_argument("--precision", choices=PRECISIONS, default="int8")
     parser.add_argument("--frequencies", type=int, default=384)
     parser.add_argument("--width", type=int, default=992)
