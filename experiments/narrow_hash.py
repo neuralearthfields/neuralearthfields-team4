@@ -291,20 +291,28 @@ def score_model(target, train, test, config, log, step):
     metrics = scores(
         log.directory, predict(session, train.coords, 8192), train.targets, None
     )
-    providers = {}
-    if metrics["final/E"] == 0:
-        providers = verify(archive, train, 8192, require_exact=False)
-    log.save_json(
-        "scores.json",
-        {
-            "metrics": metrics,
-            "code_revision": config["code_revision"],
-            "verification": providers,
-            "verified_exact_fit_below_limit": len(providers) == 2
-            and not any(providers.values())
-            and archive.stat().st_size < SIZE_LIMIT,
-        },
-    )
+    provider = session.get_providers()[0]
+    verified = {provider: metrics["final/E"]}
+    result = {
+        "metrics": metrics,
+        "code_revision": config["code_revision"],
+        "verification": verified,
+        "verified_exact_fit_below_limit": False,
+    }
+    log.save_json("scores.json", result)
+    if metrics["final/E"] == 0 and archive.stat().st_size < SIZE_LIMIT:
+        other = (
+            "CPUExecutionProvider"
+            if provider == "CUDAExecutionProvider"
+            else "CUDAExecutionProvider"
+        )
+        verified.update(
+            verify(archive, train, 8192, require_exact=False, providers=(other,))
+        )
+        result["verified_exact_fit_below_limit"] = len(verified) == 2 and not any(
+            verified.values()
+        )
+        log.save_json("scores.json", result)
     log.log(metrics, step)
 
 

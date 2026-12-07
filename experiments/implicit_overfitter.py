@@ -293,7 +293,7 @@ def export(model, directory, revision):
     return archive_path
 
 
-def verify(archive_path, train, batch_size, require_exact):
+def verify(archive_path, train, batch_size, require_exact, providers=None):
     import onnxruntime as ort
 
     with ZipFile(archive_path) as archive:
@@ -301,7 +301,7 @@ def verify(archive_path, train, batch_size, require_exact):
     options = ort.SessionOptions()
     options.intra_op_num_threads = torch.get_num_threads()
     errors = {}
-    for provider in ("CUDAExecutionProvider", "CPUExecutionProvider"):
+    for provider in providers or ("CUDAExecutionProvider", "CPUExecutionProvider"):
         configured = (
             [(provider, {"use_tf32": "0"}), "CPUExecutionProvider"]
             if provider == "CUDAExecutionProvider"
