@@ -1,6 +1,8 @@
 """Fit learned multiresolution grids with dense coarse levels and hashed fine levels."""
 
 import argparse
+import hashlib
+import json
 import math
 import os
 import shutil
@@ -21,6 +23,23 @@ from nef.train import interrupt
 
 from .implicit_overfitter import sphere_coordinates
 from .narrow_hash import PackedChannels, SharedWeights, score_model, train_field
+
+
+GRID_SETTINGS = (
+    "space",
+    "table_bits",
+    "fine_table_bits",
+    "fine_levels",
+    "levels",
+    "features",
+    "aspect",
+    "interpolation",
+    "min_resolution",
+    "max_resolution",
+    "width",
+    "depth",
+    "coordinate_skip",
+)
 
 
 class InstantWeights(SharedWeights):
@@ -213,6 +232,19 @@ def fit(args, config, log):
     model = nn.Sequential(grid, decoder(grid.out_features, args.width, args.depth)).to(
         device
     )
+    if args.resume_grid:
+        state = torch.load(
+            args.resume_grid / "best.pt", map_location=device, weights_only=True
+        )
+        saved = args.resume_config
+        previous_precision = (saved["bits"], saved.get("coarse_int8", 0))
+        if previous_precision == (args.bits, args.coarse_int8) and not args.float_minutes:
+            model.load_state_dict(state)
+            grid.table.quantized = True
+        else:
+            for name in ("0.table.limits", "0.table.scale"):
+                state[name] = model.state_dict()[name]
+            model.load_state_dict(state)
     print(f"Learned rows per level: {grid.table.dimensions}", flush=True)
     with TemporaryDirectory(prefix="nef-instant-grid-") as directory:
         checkpoint = Path(directory) / "best.pt"
@@ -272,6 +304,8 @@ def main(reference):
     parser.add_argument("--batch-size", type=int, default=2048)
     parser.add_argument("--fit-minutes", type=float, default=36)
     parser.add_argument("--float-minutes", type=float, default=16)
+    parser.add_argument("--quantization-ramp", type=float, default=0)
+    parser.add_argument("--resume-grid", type=Path)
     parser.add_argument("--steps", type=int, default=1_000_000)
     parser.add_argument("--scan-every", type=int, default=2000)
     parser.add_argument("--margin", type=float, default=0.08)
@@ -290,8 +324,12 @@ def main(reference):
         and not 1 <= args.fine_table_bits <= 23
     ):
         parser.error("Specify both a valid fine table capacity and a fine level count")
-    if not (0 < args.float_minutes < args.fit_minutes):
-        parser.error("Allocate time for floating-point and quantized fitting")
+    if not (
+        0 <= args.float_minutes
+        and 0 <= args.quantization_ramp
+        and args.float_minutes + args.quantization_ramp < args.fit_minutes
+    ) or (not args.float_minutes and not args.resume_grid):
+        parser.error("Allocate time for quantized fitting and warm up new grids")
     if not 0 <= args.coarse_int8 < args.levels or (args.bits == 8 and args.coarse_int8):
         parser.error(
             "Reserve a proper subset of coarse levels at INT8 on a four-bit grid"
@@ -300,6 +338,7 @@ def main(reference):
     config = {
         **vars(args),
         "data": str(args.data.resolve()),
+        "resume_grid": str(args.resume_grid.resolve()) if args.resume_grid else None,
         "split": "full grid",
         "weight_format": "instant-packed-channels",
         "code_revision": subprocess.check_output(
@@ -309,6 +348,21 @@ def main(reference):
             ["git", "-C", str(reference), "rev-parse", "HEAD"], text=True
         ).strip(),
     }
+    if args.resume_grid:
+        source = args.resume_grid
+        if not (source / "config.json").is_file() or not (source / "best.pt").is_file():
+            parser.error("Provide an Instant-NGP run directory with its saved weights")
+        args.resume_config = json.loads((source / "config.json").read_text())
+        saved = {"fine_levels": 0, "fine_table_bits": None} | args.resume_config
+        if saved.get("weight_format") != "instant-packed-channels" or any(
+            saved.get(name) != getattr(args, name) for name in GRID_SETTINGS
+        ):
+            parser.error("Resume with the source grid geometry and decoder dimensions")
+        if Path(saved["data"]).resolve() != args.data.resolve():
+            parser.error("Resume using the same benchmark training data")
+        with (source / "best.pt").open("rb") as checkpoint:
+            value = hashlib.file_digest(checkpoint, "sha256").hexdigest()
+        config.update(source_code_revision=saved["code_revision"], source_sha256=value)
     signal.signal(signal.SIGTERM, interrupt)
     table_sizes = f"t{args.table_bits}"
     if args.fine_levels:

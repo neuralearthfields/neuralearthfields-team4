@@ -63,6 +63,7 @@ class SharedWeights(nn.Module):
         super().__init__()
         self.weight = embedding.weight
         self.quantized = False
+        self.quantization_fraction = 1.0
         self.low_channels = low_channels
         self.levels = levels
         self.register_buffer("active", active)
@@ -94,7 +95,9 @@ class SharedWeights(nn.Module):
         weights = F.embedding(keys, self.weight, sparse=True) * self.active[keys, None]
         if self.quantized:
             quantized = self.codes(weights) * self.scale
-            weights = weights + (quantized - weights).detach()
+            weights = (
+                weights + (quantized - weights).detach() * self.quantization_fraction
+            )
         return weights
 
     @torch.no_grad()
@@ -157,8 +160,13 @@ def choose_low_precision_channels(model):
 
 def train_field(model, coords, labels, args, log, checkpoint):
     grid, readout = model
-    weight_optimizer = torch.optim.SparseAdam([grid.table.weight], lr=0.004)
-    head_optimizer = torch.optim.AdamW(readout.parameters(), lr=0.0005, fused=True)
+    weight_optimizer = torch.optim.SparseAdam(
+        [grid.table.weight], lr=0.0015 if grid.table.quantized else 0.004
+    )
+    head_optimizer = torch.optim.AdamW(
+        readout.parameters(), lr=0.00015 if grid.table.quantized else 0.0005, fused=True
+    )
+    ramp_minutes = getattr(args, "quantization_ramp", 0)
     started = monotonic()
     best = (len(labels) + 1, len(labels) + 1)
     for step in range(args.steps + 1):
@@ -178,6 +186,12 @@ def train_field(model, coords, labels, args, log, checkpoint):
             weight_optimizer.param_groups[0]["lr"] = 0.0015
             head_optimizer.param_groups[0]["lr"] = 0.00015
             best = (len(labels) + 1, len(labels) + 1)
+        fraction = (
+            min(1.0, max(0.0, (elapsed - args.float_minutes) / ramp_minutes))
+            if grid.table.quantized and ramp_minutes and not finished
+            else 1.0
+        )
+        grid.table.quantization_fraction = fraction
         if step % args.scan_every == 0 or finished:
             gap = margins(model, coords, labels, 16384)
             errors = int((gap <= 0).sum())
@@ -187,13 +201,16 @@ def train_field(model, coords, labels, args, log, checkpoint):
                     "train/errors_or_ties": errors,
                     "train/low_margin": len(hard),
                     "train/quantized": int(grid.table.quantized),
+                    "train/quantization_fraction": (
+                        fraction if grid.table.quantized else 0.0
+                    ),
                 },
                 step,
             )
-            if (errors, len(hard)) < best:
+            if fraction == 1.0 and (errors, len(hard)) < best:
                 best = (errors, len(hard))
                 torch.save(model.state_dict(), checkpoint)
-            if grid.table.quantized and not len(hard):
+            if grid.table.quantized and fraction == 1.0 and not len(hard):
                 break
         if finished:
             break
