@@ -226,6 +226,11 @@ def fit(args, config, log):
         ):
             raise ValueError("Packed channel weights differ from the fitted weights")
     target[0].table = packed
+    score_model(target, train, test, config, log, step)
+
+
+def score_model(target, train, test, config, log, step):
+    device = torch.device("cuda")
     target = nn.Sequential(target, nn.Softmax(dim=1))
     sample = torch.cat((train.coords[:: len(train) // 129][:129], test.coords[:16]))
     session = export_model(target, log.directory, sample, device, 4, False)
