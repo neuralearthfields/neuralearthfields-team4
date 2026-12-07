@@ -23,7 +23,7 @@ from nef.runs_log import RunLog
 from nef.sparse_table import IntegerRows, SparseTable
 
 from .instant_additive import ResidualField, SelectiveRows
-from .instant_grid import InstantGrid
+from .instant_grid import InstantGrid, MixedLevelRows
 from .instant_recovery import restore_rows
 from .narrow_hash import PackedChannels
 from .verify_grid_export import score_archive
@@ -91,12 +91,13 @@ def read_model(path, layout, device):
         torch.from_numpy(arrays["0.grid.table.base.address.scale"].copy()), 3,
     ).to(device)
     grid.table = packed_grid
-    return model, original
+    return model, original, torch.from_numpy(detail), torch.from_numpy(precise)
 
 
 def fit_centers(vectors, counts, entries, metric):
     """Weighted Lloyd iterations over the distinct pairs of learned INT4 codes."""
-    centers = vectors.new_zeros((entries, 2))
+    width = vectors.shape[1]
+    centers = vectors.new_zeros((entries, width))
     distance = vectors.float() @ metric
     best = distance.square().sum(1)
     for k in range(1, entries):
@@ -107,7 +108,7 @@ def fit_centers(vectors, counts, entries, metric):
         distance = (vectors[:, None] - centers).float() @ metric
         index = distance.square().sum(-1).argmin(1)
         weights = counts.new_zeros((entries,)).index_add_(0, index, counts)
-        sums = counts.new_zeros((entries, 2)).index_add_(0, index, vectors * counts[:, None])
+        sums = counts.new_zeros((entries, width)).index_add_(0, index, vectors * counts[:, None])
         values = (sums / weights.clamp_min(1)[:, None]).round().to(centers.dtype)
         centers[1:] = torch.where(weights[1:, None] > 0, values[1:], centers[1:])
     index = (((vectors[:, None] - centers).float() @ metric).square().sum(-1)).argmin(1)
@@ -160,22 +161,49 @@ class IndexStream(nn.Module):
         return ((pair // self.shift[cursor % 8]) % (1 << self.bits)).long()
 
 
-class CodebookRows(nn.Module):
-    def __init__(self, ids, books, precise, scale, bits, stride):
+class PaletteRows(nn.Module):
+    def __init__(self, ids, books, scale, bits, stride):
         super().__init__()
         self.index = SparseTable(ids[:, None], scale, bitmap=True, stride=stride)
         self.stream = IndexStream(self.index.values.flatten(), bits)
-        self.precise = PackedChannels(precise, scale, 2)
         self.register_buffer("book", books.flatten(0, 1))
         self.register_buffer("level_start", torch.arange(len(books)).view(-1, 1) << bits)
 
     def rows(self, keys):
-        low = self.book[self.level_start + self.stream(self.index.index(keys))].int()
+        return self.book[self.level_start + self.stream(self.index.index(keys))].int()
+
+
+class CodebookRows(nn.Module):
+    def __init__(self, ids, books, precise, scale, bits, stride):
+        super().__init__()
+        self.low = PaletteRows(ids, books, scale, bits, stride)
+        self.precise = PackedChannels(precise, scale, 2)
+
+    def rows(self, keys):
+        low = self.low.rows(keys)
         high = self.precise.rows(keys)
         return torch.where(high.ne(0).any(-1, keepdim=True), high, low)
 
     def forward(self, keys):
-        return self.rows(keys).float() * self.index.scale
+        return self.rows(keys).float() * self.low.index.scale
+
+
+class ResidualCodebook(nn.Module):
+    def __init__(self, ids, books, restored, precise, scale, bits, stride):
+        super().__init__()
+        self.low = PaletteRows(ids, books, scale, bits, stride)
+        self.restored = MixedLevelRows(restored, scale, 0, 3)
+        self.precise = SparseTable(precise, scale, bitmap=True, stride=stride)
+
+    def forward(self, keys):
+        low = self.low.rows(keys)
+        high = self.restored.rows(keys)
+        rows = torch.where(high.ne(0).any(-1, keepdim=True), high, low)
+        indices = self.precise.index(keys)
+        return torch.where(
+            (indices > 0).unsqueeze(-1), self.precise.values[indices].float(),
+            rows.float() * self.low.index.scale,
+        )
 
 
 def recover(model, exact, books, ids, coords, labels, args, log):
@@ -210,25 +238,93 @@ def recover(model, exact, books, ids, coords, labels, args, log):
     return fitted, precise, step
 
 
+def reduce_residual(model, codes, precise, coords, labels, args, log, start):
+    grid = model.grid
+    scale = grid.table.base.address.scale
+    sizes = tuple(grid.slots.flatten().tolist())
+    device = coords.device
+    codes = codes.to(device)
+    precise = precise.to(device)
+    has_precise = precise.ne(0).any(1)
+    vectors = torch.cartesian_prod(*[torch.arange(-3, 4, device=device)] * 4).to(torch.int8)
+    place_values = 7 ** torch.arange(3, -1, -1, device=device)
+    precision = 1 << args.residual_bits
+    reduced, books, ids, original = [], [], [], []
+    for level, chunk in enumerate(codes.split(sizes)):
+        index = ((chunk.int() + 3) * place_values).sum(1)
+        counts = torch.bincount(index, minlength=len(vectors)).float()
+        counts[1200] = 0
+        metric = model.readout.weight[:, level * 4 : level * 4 + 4].T * scale[level, 0, :, None]
+        centers, matches = fit_centers(vectors, counts, precision, metric)
+        mapped = matches[index]
+        mapped[index == 1200] = 0
+        books.append(centers)
+        ids.append(mapped.byte())
+        reduced.append(centers[mapped].float() * scale[level, 0])
+        original.append(chunk.float() * scale[level, 0])
+    reduced = torch.cat(reduced)
+    original = torch.cat(original)
+    for values in (reduced, original):
+        values[has_precise] = precise[has_precise]
+    goal = (0.85 * margins(model, coords, labels, 16384)).clamp_max(args.margin)
+    if (goal <= 0).any():
+        raise ValueError("Residual compression requires an exact starting model")
+    fitted = reduced.clone()
+    grid.table = IntegerRows(fitted, torch.ones_like(scale))
+    for step in range(args.sweeps + 1):
+        gap = margins(model, coords, labels, 16384)
+        weak = (gap < goal).nonzero().flatten()
+        log.log({"residual/errors_or_ties": int((gap <= 0).sum()),
+                 "residual/restored_rows": int(fitted.ne(reduced).any(1).sum())}, start + step)
+        if not len(weak) or step == args.sweeps:
+            break
+        for indices in weak.split(2048):
+            with torch.no_grad():
+                active = class_margin(model(coords[indices]), labels[indices]) < goal[indices]
+            if active.any():
+                indices = indices[active]
+                restore_rows(model, original, coords[indices], labels[indices],
+                             step >= args.sweeps // 2, base=model.base)
+    correction = torch.where(fitted.ne(reduced).any(1, keepdim=True), codes, 0)
+    packed = ResidualCodebook(
+        torch.cat(ids).cpu(), torch.stack(books).cpu(), correction.cpu(), precise.cpu(),
+        scale.cpu(), args.residual_bits, args.stride,
+    ).to(device)
+    for level, part in enumerate(fitted.split(sizes)):
+        offset = int(grid.offsets.flatten()[level])
+        for index in torch.arange(len(part), device=device).split(65536):
+            keys = (index + offset).reshape(-1, 1, 1).expand(-1, len(sizes), 1)
+            if not torch.equal(packed(keys)[:, level, 0], part[index]):
+                raise ValueError("The exported residual differs from the restored grid values")
+    grid.table = packed
+    return start + step
+
+
 def run(args, config, layout, log):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    model, exact = read_model(args.source / "model.onnx", layout, device)
+    model, exact, detail, detail_precise = read_model(args.source / "model.onnx", layout, device)
     data = load_worldcover(args.data, "train")
-    books, ids = build_books(model, exact, args)
-    fitted, precise, step = recover(
-        model, exact, books, ids, data.coords.to(device), data.targets.to(device), args, log
-    )
+    coords, labels = data.coords.to(device), data.targets.to(device)
     grid = model.base[0]
-    packed = CodebookRows(ids.cpu(), books.cpu(), precise.cpu(), grid.table.scale.cpu(), args.bits, args.stride).to(device)
-    for level, part in enumerate(fitted.split(grid.level_sizes)):
-        offset = int(grid.offsets.flatten()[level])
-        for index in torch.arange(len(part), device=device).split(65536):
-            keys = (index + offset).reshape(-1, 1, 1).expand(-1, len(grid.level_sizes), 1)
-            if not torch.equal(packed.rows(keys)[:, level, 0], part[index]):
-                raise ValueError("The exported codebook differs from the restored grid values")
-    grid.table = packed
+    step = 0
+    scale = grid.table.scale.cpu()
+    if args.bits:
+        books, ids = build_books(model, exact, args)
+        fitted, precise, step = recover(model, exact, books, ids, coords, labels, args, log)
+        packed = CodebookRows(ids.cpu(), books.cpu(), precise.cpu(), scale, args.bits, args.stride).to(device)
+        for level, part in enumerate(fitted.split(grid.level_sizes)):
+            offset = int(grid.offsets.flatten()[level])
+            for index in torch.arange(len(part), device=device).split(65536):
+                keys = (index + offset).reshape(-1, 1, 1).expand(-1, len(grid.level_sizes), 1)
+                if not torch.equal(packed.rows(keys)[:, level, 0], part[index]):
+                    raise ValueError("The exported codebook differs from the restored grid values")
+        grid.table = packed
+    else:
+        grid.table = PackedChannels(exact.cpu(), scale, 2).to(device)
+    if args.residual_bits:
+        step = reduce_residual(model, detail, detail_precise, coords, labels, args, log, step)
     export_onnx(nn.Sequential(model, nn.Softmax(dim=1)), log.directory, False)
     path = log.directory / "model.onnx"
     graph = onnx.load(path)
@@ -246,7 +342,8 @@ def main(reference):
     parser.add_argument("--device", choices=("cuda",), default="cuda")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8192)
-    parser.add_argument("--bits", type=int, choices=(4, 5, 6, 7), default=5)
+    parser.add_argument("--bits", type=int, choices=(0, 4, 5, 6, 7), default=5)
+    parser.add_argument("--residual-bits", type=int, choices=(0, 5, 6, 7, 8), default=0)
     parser.add_argument("--keep-coarse", type=int, default=6)
     parser.add_argument("--stride", type=int, choices=(2, 4, 8, 16), default=8)
     parser.add_argument("--margin", type=float, default=0.045)
@@ -260,7 +357,8 @@ def main(reference):
         or source.get("points") != 5_504_940 or layout.get("bits") != 3
         or Path(layout["data"]).resolve() != args.data.resolve()):
         parser.error("The input must be a verified exact three-bit residual overfitter")
-    if not (0 <= args.keep_coarse < 12 and 0 <= args.drop < 1 and args.margin > 0 and args.sweeps > 1):
+    if not ((args.bits or args.residual_bits) and 0 <= args.keep_coarse < 12
+            and 0 <= args.drop < 1 and args.margin > 0 and args.sweeps > 1):
         parser.error("Use a valid coarse level count, pruning fraction and recovery budget")
     checksum = hashlib.sha256((args.source / "model.onnx").read_bytes()).hexdigest()
     if checksum != source.get("source_onnx_sha256"):
@@ -273,7 +371,7 @@ def main(reference):
         "source_code_revision": revision, "code_revision": revision,
         "reference_revision": subprocess.check_output(["git", "-C", str(reference), "rev-parse", "HEAD"], text=True).strip(),
     }
-    log = RunLog(Path(os.environ["NEF_RUN_DIR"]), f"overfitter-exact-grid-vq{args.bits}-s{args.seed}",
+    log = RunLog(Path(os.environ["NEF_RUN_DIR"]), f"overfitter-exact-grid-vq{args.bits}-r{args.residual_bits}-s{args.seed}",
                  config, "final/S", args.sweeps, upload=False)
     outcome = "failed"
     try:
