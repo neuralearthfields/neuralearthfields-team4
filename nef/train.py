@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from experiments._regional_field import run_regional
-from experiments.implicit_overfitter import build_parser, run
+from experiments.implicit_overfitter import PRECISIONS, build_parser, run
 
 
 def main():
@@ -17,9 +17,7 @@ def main():
     parser.add_argument("--joint-after", type=int, default=0)
     parser.add_argument("--joint-batch-size", type=int, default=512)
     parser.add_argument("--base-checkpoint", type=Path)
-    parser.add_argument(
-        "--base-precision", choices=("int8", "int4", "ternary"), default="int4"
-    )
+    parser.add_argument("--base-precision", choices=PRECISIONS, default="int4")
     args = parser.parse_args()
     if args.output is not None or args.train_limit:
         parser.error(

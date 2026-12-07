@@ -19,33 +19,73 @@ from ._data import NUM_CLASSES, WorldCoverDataset
 
 SIZE_LIMIT = 4_000_000
 TARGET_MARGIN = 0.1
+PRECISIONS = ("int8", "int4", "ternary", "cluster4")
 
 
-def quantize(weight, precision="int8"):
+def set_precision(layer, precision):
+    layer.precision = precision
+    layer.cluster_steps = None
+    if precision == "cluster4":
+        initial = (torch.linspace(0, 1, 8) ** 1.5).diff().log()
+        layer.cluster_steps = nn.Parameter(initial)
+
+
+def cluster_values(steps):
+    if steps is None:
+        return None
+    positive = steps.softmax(dim=0).cumsum(0)
+    return torch.cat((-positive.flip(0), steps.new_zeros(1), positive))
+
+
+def quantize(weight, precision="int8", centers=None):
     magnitude = weight.detach().abs()
     if precision == "ternary":
         scale = magnitude.mean(dim=-1, keepdim=True).clamp_min(1e-8)
         limit = 1
     else:
-        limit = 7 if precision == "int4" else 127
+        limit = 7 if precision in ("int4", "cluster4") else 127
         scale = magnitude.amax(dim=-1, keepdim=True).clamp_min(1e-8) / limit
+    if centers is not None:
+        scale = scale * limit
+        boundaries = (centers[:-1] + centers[1:]) * 0.5
+        codes = torch.bucketize(weight.detach() / scale, boundaries.detach()) - limit
+        return codes, scale
     codes = (weight / scale).round().clamp(-limit, limit)
     return codes, scale
 
 
-class QuantizedLinear(nn.Linear):
-    precision = "int8"
+def dequantize(codes, scale, centers):
+    values = codes.float() if centers is None else centers[codes.long() + 7]
+    return values * scale
 
+
+def train_weight(weight, precision, cluster_steps):
+    centers = cluster_values(cluster_steps)
+    codes, scale = quantize(weight, precision, centers)
+    decoded = dequantize(codes, scale, centers)
+    if centers is not None:
+        return decoded + (weight - weight.detach())
+    return weight + (decoded - weight).detach()
+
+
+def load_weights(model, path, device):
+    state = torch.load(path, map_location=device, weights_only=True)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if any(not key.endswith(".cluster_steps") for key in (*missing, *unexpected)):
+        raise ValueError(f"{path} does not match the model architecture")
+
+
+class QuantizedLinear(nn.Linear):
     def forward(self, features):
-        codes, scale = quantize(self.weight, self.precision)
-        weight = self.weight + (codes * scale - self.weight).detach()
+        weight = train_weight(self.weight, self.precision, self.cluster_steps)
         return F.linear(features, weight, self.bias)
 
 
 class PackedWeight(nn.Module):
     def __init__(self, layer):
         super().__init__()
-        codes, scale = quantize(layer.weight.detach(), layer.precision)
+        centers = cluster_values(layer.cluster_steps)
+        codes, scale = quantize(layer.weight.detach(), layer.precision, centers)
         self.inputs = codes.shape[-1]
         self.precision = layer.precision
         if self.precision != "int8":
@@ -71,13 +111,16 @@ class PackedWeight(nn.Module):
         self.register_buffer("codes", codes)
         self.register_buffer("scale", scale)
         self.register_buffer("bias", layer.bias.detach().clone())
+        self.register_buffer(
+            "centers", centers.detach() if centers is not None else None
+        )
 
     def weight(self):
         codes = self.codes
         if self.precision != "int8":
             digits = (codes.to(torch.int32).unsqueeze(-1) // self.powers) % self.radix
             codes = digits.flatten(-2)[..., : self.inputs] - self.zero
-        return codes.float() * self.scale
+        return dequantize(codes, self.scale, self.centers)
 
 
 class PackedLinear(PackedWeight):
@@ -98,7 +141,7 @@ class CoordinateField(nn.Module):
             + [QuantizedLinear(width, NUM_CLASSES)]
         )
         for layer in self.layers:
-            layer.precision = precision
+            set_precision(layer, precision)
         self.activation = activation
 
     def logits(self, coords):
@@ -274,9 +317,7 @@ def run(args):
         args.precision,
     ).to(device)
     if args.resume:
-        model.load_state_dict(
-            torch.load(args.resume, map_location=device, weights_only=True)
-        )
+        load_weights(model, args.resume, device)
     optimizer = torch.optim.AdamW(
         [
             {"params": model.layers.parameters()},
@@ -338,9 +379,7 @@ def build_parser():
         "--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "4"))
     )
     parser.add_argument("--activation", choices=("silu", "sine"), default="silu")
-    parser.add_argument(
-        "--precision", choices=("int8", "int4", "ternary"), default="int8"
-    )
+    parser.add_argument("--precision", choices=PRECISIONS, default="int8")
     parser.add_argument("--frequencies", type=int, default=384)
     parser.add_argument("--width", type=int, default=992)
     parser.add_argument("--depth", type=int, default=4)

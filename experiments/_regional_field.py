@@ -10,7 +10,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from ._data import NUM_CLASSES, WorldCoverDataset
-from .implicit_overfitter import CoordinateField, PackedWeight, quantize, score_export
+from .implicit_overfitter import (
+    CoordinateField,
+    PackedWeight,
+    load_weights,
+    score_export,
+    set_precision,
+    train_weight,
+)
 
 
 class ParallelLinear(nn.Module):
@@ -20,13 +27,12 @@ class ParallelLinear(nn.Module):
         self.weight = nn.Parameter(torch.empty(experts, outputs, inputs))
         nn.init.uniform_(self.weight, -bound, bound)
         self.bias = nn.Parameter(torch.zeros(experts, outputs))
-        self.precision = precision
+        set_precision(self, precision)
 
     def forward(self, features, experts=None):
         weight = self.weight if experts is None else self.weight[experts]
         bias = self.bias if experts is None else self.bias[experts]
-        codes, scale = quantize(weight, self.precision)
-        weight = weight + (codes * scale - weight).detach()
+        weight = train_weight(weight, self.precision, self.cluster_steps)
         return torch.bmm(features, weight.transpose(1, 2)) + bias[:, None, :]
 
 
@@ -124,7 +130,7 @@ def load_base(checkpoint, precision, device):
         settings["activation"],
         precision,
     )
-    base.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+    load_weights(base, checkpoint, "cpu")
     return base.to(device).eval().requires_grad_(False)
 
 
@@ -218,9 +224,7 @@ def run_regional(args):
                 [base.logits(batch) for batch in coords.split(8192)]
             )
     if args.resume:
-        model.load_state_dict(
-            torch.load(args.resume, map_location=device, weights_only=True)
-        )
+        load_weights(model, args.resume, device)
     points, counts, offsets = point_groups(model, xyz)
     live = (counts > 0).nonzero().flatten()
     ranges = torch.stack((offsets, counts), dim=1).tolist()
