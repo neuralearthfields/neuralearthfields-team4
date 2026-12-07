@@ -66,17 +66,25 @@ def run(args, config, log):
 def score_archive(args, config, log, path, step=1):
     onnx.checker.check_model(str(path))
     archive = log.directory / "submission.zip"
-    with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as package:
-        package.write(path, path.name)
+    if getattr(args, "zopfli", False):
+        with archive.open("wb") as handle:
+            subprocess.run(
+                ["pigz", "--zip", "-11", "-p", "2", "--no-time", "--stdout", path.name],
+                cwd=path.parent, stdout=handle, check=True,
+            )
+    else:
+        with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as package:
+            package.write(path, path.name)
     with ZipFile(archive) as package:
         if package.read(path.name) != path.read_bytes():
             raise ValueError("The archived ONNX differs from the model being verified")
     data = load_worldcover(args.data, "train")
     verification = {}
     normalization = {}
-    for device in ("cuda", "cpu"):
+    devices = ("cpu",) if getattr(args, "cpu_only", False) else ("cuda", "cpu")
+    for device in devices:
         provider, predicted, error = predict_probabilities(path, data, device, args)
-        if device == "cuda":
+        if not verification:
             metrics = scores(log.directory, predicted, data.targets, None)
         verification[provider] = int((predicted != data.targets).sum())
         normalization[provider] = error
@@ -90,7 +98,8 @@ def score_archive(args, config, log, path, step=1):
         "code_revision": config["source_code_revision"],
         "verification_code_revision": config["code_revision"],
         "verified_exact_fit_below_limit": (
-            not any(verification.values()) and archive.stat().st_size < SIZE_LIMIT
+            len(verification) == 2 and not any(verification.values())
+            and archive.stat().st_size < SIZE_LIMIT
         ),
     })
     log.log(metrics, step)
