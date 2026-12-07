@@ -21,33 +21,74 @@ SIZE_LIMIT = 4_000_000
 TARGET_MARGIN = 0.1
 
 
-def quantize(weight):
-    scale = weight.detach().abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127
-    codes = (weight / scale).round().clamp(-127, 127)
+def quantize(weight, precision="int8"):
+    magnitude = weight.detach().abs()
+    if precision == "ternary":
+        scale = magnitude.mean(dim=-1, keepdim=True).clamp_min(1e-8)
+        limit = 1
+    else:
+        limit = 7 if precision == "int4" else 127
+        scale = magnitude.amax(dim=-1, keepdim=True).clamp_min(1e-8) / limit
+    codes = (weight / scale).round().clamp(-limit, limit)
     return codes, scale
 
 
 class QuantizedLinear(nn.Linear):
+    precision = "int8"
+
     def forward(self, features):
-        codes, scale = quantize(self.weight)
+        codes, scale = quantize(self.weight, self.precision)
         weight = self.weight + (codes * scale - self.weight).detach()
         return F.linear(features, weight, self.bias)
 
 
-class PackedLinear(nn.Module):
+class PackedWeight(nn.Module):
     def __init__(self, layer):
         super().__init__()
-        codes, scale = quantize(layer.weight.detach())
-        self.register_buffer("codes", codes.to(torch.int8))
+        codes, scale = quantize(layer.weight.detach(), layer.precision)
+        self.inputs = codes.shape[-1]
+        self.precision = layer.precision
+        if self.precision != "int8":
+            # Base-three digits and four-bit weights both fit into whole bytes.
+            # Decoding these constants is independent of the query coordinates.
+            self.radix, digits_per_byte, self.zero = (
+                (3, 5, 1) if self.precision == "ternary" else (16, 2, 7)
+            )
+            powers = self.radix ** torch.arange(digits_per_byte, dtype=torch.int32)
+            digits = F.pad(
+                codes.to(torch.int32) + self.zero,
+                (0, -self.inputs % digits_per_byte),
+                value=self.zero,
+            )
+            codes = (
+                (digits.unflatten(-1, (-1, digits_per_byte)) * powers)
+                .sum(dim=-1)
+                .to(torch.uint8)
+            )
+            self.register_buffer("powers", powers)
+        else:
+            codes = codes.to(torch.int8)
+        self.register_buffer("codes", codes)
         self.register_buffer("scale", scale)
         self.register_buffer("bias", layer.bias.detach().clone())
 
+    def weight(self):
+        codes = self.codes
+        if self.precision != "int8":
+            digits = (codes.to(torch.int32).unsqueeze(-1) // self.powers) % self.radix
+            codes = digits.flatten(-2)[..., : self.inputs] - self.zero
+        return codes.float() * self.scale
+
+
+class PackedLinear(PackedWeight):
     def forward(self, features):
-        return F.linear(features, self.codes.float() * self.scale, self.bias)
+        return F.linear(features, self.weight(), self.bias)
 
 
 class CoordinateField(nn.Module):
-    def __init__(self, frequencies, width, depth, max_frequency, activation):
+    def __init__(
+        self, frequencies, width, depth, max_frequency, activation, precision="int8"
+    ):
         super().__init__()
         bands = torch.linspace(0, max_frequency, frequencies).exp2()
         self.projection = nn.Parameter(torch.randn(3, frequencies) * bands)
@@ -56,6 +97,8 @@ class CoordinateField(nn.Module):
             + [QuantizedLinear(width, width) for _ in range(depth - 1)]
             + [QuantizedLinear(width, NUM_CLASSES)]
         )
+        for layer in self.layers:
+            layer.precision = precision
         self.activation = activation
 
     def logits(self, coords):
@@ -223,7 +266,12 @@ def run(args):
     coords = train.coords.to(device)
     labels = train.targets.to(device)
     model = CoordinateField(
-        args.frequencies, args.width, args.depth, args.max_frequency, args.activation
+        args.frequencies,
+        args.width,
+        args.depth,
+        args.max_frequency,
+        args.activation,
+        args.precision,
     ).to(device)
     if args.resume:
         model.load_state_dict(
@@ -290,6 +338,9 @@ def build_parser():
         "--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "4"))
     )
     parser.add_argument("--activation", choices=("silu", "sine"), default="silu")
+    parser.add_argument(
+        "--precision", choices=("int8", "int4", "ternary"), default="int8"
+    )
     parser.add_argument("--frequencies", type=int, default=384)
     parser.add_argument("--width", type=int, default=992)
     parser.add_argument("--depth", type=int, default=4)

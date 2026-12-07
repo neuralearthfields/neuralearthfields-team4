@@ -1,5 +1,6 @@
 """Learn a continuous mixture of coordinate MLPs with overlapping sphere caps."""
 
+import json
 import math
 import subprocess
 from time import monotonic
@@ -9,36 +10,31 @@ import torch.nn.functional as F
 from torch import nn
 
 from ._data import NUM_CLASSES, WorldCoverDataset
-from .implicit_overfitter import quantize, scan, score_export
+from .implicit_overfitter import PackedWeight, quantize, score_export
 
 
 class ParallelLinear(nn.Module):
-    def __init__(self, experts, inputs, outputs):
+    def __init__(self, experts, inputs, outputs, precision):
         super().__init__()
         bound = 1 / math.sqrt(inputs)
         self.weight = nn.Parameter(torch.empty(experts, outputs, inputs))
         nn.init.uniform_(self.weight, -bound, bound)
         self.bias = nn.Parameter(torch.zeros(experts, outputs))
+        self.precision = precision
 
     def forward(self, features, experts=None):
         weight = self.weight if experts is None else self.weight[experts]
         bias = self.bias if experts is None else self.bias[experts]
-        codes, scale = quantize(weight)
+        codes, scale = quantize(weight, self.precision)
         weight = weight + (codes * scale - weight).detach()
         return torch.bmm(features, weight.transpose(1, 2)) + bias[:, None, :]
 
 
-class PackedParallelLinear(nn.Module):
-    def __init__(self, layer):
-        super().__init__()
-        codes, scale = quantize(layer.weight.detach())
-        self.register_buffer("codes", codes.to(torch.int8))
-        self.register_buffer("scale", scale)
-        self.register_buffer("bias", layer.bias.detach().clone())
-
+class PackedParallelLinear(PackedWeight):
     def forward(self, features, experts=None):
-        weight = self.codes.float() * self.scale
-        return torch.bmm(features, weight.transpose(1, 2)) + self.bias[:, None, :]
+        return (
+            torch.bmm(features, self.weight().transpose(1, 2)) + self.bias[:, None, :]
+        )
 
 
 def unit_sphere(coords):
@@ -48,7 +44,7 @@ def unit_sphere(coords):
 
 
 class RegionalField(nn.Module):
-    def __init__(self, experts, bands, width, max_frequency):
+    def __init__(self, experts, bands, width, max_frequency, precision="int8"):
         super().__init__()
         z = 1 - (2 * torch.arange(experts, dtype=torch.float32) + 1) / experts
         longitude = torch.arange(experts) * (math.pi * (3 - math.sqrt(5)))
@@ -62,9 +58,9 @@ class RegionalField(nn.Module):
         self.register_buffer("projection", torch.randn(3, bands) * scales)
         self.layers = nn.ModuleList(
             [
-                ParallelLinear(experts, bands * 2 + 3, width),
-                ParallelLinear(experts, width, width),
-                ParallelLinear(experts, width, NUM_CLASSES),
+                ParallelLinear(experts, bands * 2 + 3, width, precision),
+                ParallelLinear(experts, width, width, precision),
+                ParallelLinear(experts, width, NUM_CLASSES, precision),
             ]
         )
 
@@ -107,10 +103,32 @@ def point_groups(model, xyz):
     return points[experts.argsort()], counts, offsets
 
 
-def run_regional(args):
-    import json
-    import time
+@torch.inference_mode()
+def scan_regions(model, xyz, labels, points, ranges, batch_size):
+    scores = xyz.new_zeros((len(xyz), NUM_CLASSES))
+    for expert, (start, count) in enumerate(ranges):
+        center = model.centers[expert : expert + 1]
+        for rows in points[start : start + count].split(batch_size):
+            if not len(rows):
+                continue
+            coords = xyz[rows]
+            weight = (coords @ center.T - model.support_cosine).clamp_min(0).square()
+            logits = model.features(
+                coords[None, :, :], center, slice(expert, expert + 1)
+            )[0]
+            scores.index_add_(0, rows, weight * logits)
+    return scores.argmax(dim=1) != labels
 
+
+def hard_examples(points, offsets, counts, incorrect):
+    hard = incorrect[points]
+    prefix = F.pad(hard.cumsum(0), (1, 0))
+    starts = prefix[offsets]
+    sizes = prefix[offsets + counts] - starts
+    return points[hard], starts, sizes
+
+
+def run_regional(args):
     started = monotonic()
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
@@ -138,7 +156,7 @@ def run_regional(args):
     labels = train.targets.to(device)
     xyz = unit_sphere(coords)
     model = RegionalField(
-        args.experts, args.frequencies, args.width, args.max_frequency
+        args.experts, args.frequencies, args.width, args.max_frequency, args.precision
     ).to(device)
     if args.resume:
         model.load_state_dict(
@@ -146,6 +164,7 @@ def run_regional(args):
         )
     points, counts, offsets = point_groups(model, xyz)
     live = (counts > 0).nonzero().flatten()
+    ranges = torch.stack((offsets, counts), dim=1).tolist()
     with torch.no_grad():
         for layer in model.layers:
             layer.weight[counts == 0] = 0
@@ -163,9 +182,13 @@ def run_regional(args):
             args.fit_minutes and monotonic() - started >= 60 * args.fit_minutes
         )
         if step % args.scan_every == 0 or finished:
-            errors, _ = scan(model, coords, labels, args.batch_size)
+            incorrect = scan_regions(model, xyz, labels, points, ranges, 8192)
+            errors = int(incorrect.sum())
+            hard, hard_offsets, hard_counts = hard_examples(
+                points, offsets, counts, incorrect
+            )
             print(
-                f"Step {step:,}: E={errors:,}, elapsed={time.monotonic() - started:.0f}s",
+                f"Step {step:,}: E={errors:,}, elapsed={monotonic() - started:.0f}s",
                 flush=True,
             )
             if errors < best:
@@ -184,6 +207,17 @@ def run_regional(args):
         experts = live[torch.randperm(len(live), device=device)[:group_size]]
         samples = torch.rand(group_size, local_batch_size, device=device)
         rows = points[offsets[experts, None] + (samples * counts[experts, None]).long()]
+        if len(hard):
+            count = local_batch_size // 2
+            candidates = (
+                hard_offsets[experts, None]
+                + (samples[:, :count] * hard_counts[experts, None]).long()
+            )
+            rows[:, :count] = torch.where(
+                hard_counts[experts, None] > 0,
+                hard[candidates.clamp_max(len(hard) - 1)],
+                rows[:, :count],
+            )
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
             logits = model.features(xyz[rows], model.centers[experts], experts)
