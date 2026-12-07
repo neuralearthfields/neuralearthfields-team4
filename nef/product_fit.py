@@ -9,7 +9,10 @@ import nef
 if __name__ == "__main__":
     reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"
     nef.__path__.insert(0, str(reference / "nef"))
-    if "--narrow" in sys.argv:
+    if "--thin" in sys.argv:
+        sys.argv.remove("--thin")
+        from experiments.thin_hash import main
+    elif "--narrow" in sys.argv:
         sys.argv.remove("--narrow")
         from experiments.narrow_hash import main
     else:

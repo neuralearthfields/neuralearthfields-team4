@@ -33,7 +33,7 @@ def decode(base, detail, ids):
     return torch.where(ids[..., None] > 0, (base + detail).clamp(-127, 127), 0)
 
 
-def read_product_weights(model, path, config):
+def read_product_weights(model, path, config, *, include_encoding=False):
     settings = config["product_quantization"]
     width = config["model_settings"]["features"]
     levels = config["model_settings"]["levels"]
@@ -80,6 +80,17 @@ def read_product_weights(model, path, config):
     with torch.no_grad():
         for name, parameter in model.named_parameters():
             parameter.copy_(torch.from_numpy(weights[name].copy()))
+    if include_encoding:
+        all_ids = np.zeros((table_length, groups), dtype=np.uint8)
+        all_ids[active[~full]] = indices[1:]
+        precise_rows = np.zeros(table_length, dtype=bool)
+        precise_rows[active[full]] = True
+        return (
+            table,
+            torch.from_numpy(book.reshape(levels, groups, 256, group).copy()),
+            torch.from_numpy(all_ids),
+            torch.from_numpy(precise_rows),
+        )
     return table
 
 
