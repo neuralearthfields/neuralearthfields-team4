@@ -12,6 +12,13 @@ from experiments.implicit_overfitter import PRECISIONS, build_parser, run
 
 
 def main():
+    if "--instant-residual" in sys.argv:
+        sys.argv.remove("--instant-residual")
+        reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"
+        nef.__path__.insert(0, str(reference / "nef"))
+        from experiments.instant_additive import main as residual_main
+
+        return residual_main(reference)
     if "--instant-grid" in sys.argv:
         sys.argv.remove("--instant-grid")
         reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"

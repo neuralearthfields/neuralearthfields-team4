@@ -168,6 +168,7 @@ def train_field(model, coords, labels, args, log, checkpoint):
     )
     ramp_minutes = getattr(args, "quantization_ramp", 0)
     rate_weight = getattr(args, "rate_weight", 0)
+    margin_only = getattr(args, "margin_only", False)
     started = monotonic()
     best = (len(labels) + 1, len(labels) + 1, float("inf"))
     for step in range(args.steps + 1):
@@ -241,8 +242,11 @@ def train_field(model, coords, labels, args, log, checkpoint):
         else:
             logits = model(inputs)
         target = labels[idx]
-        loss = F.cross_entropy(logits, target)
-        if grid.table.quantized:
+        if margin_only:
+            loss = F.relu(args.margin - class_margin(logits, target)).mean()
+        else:
+            loss = F.cross_entropy(logits, target)
+        if grid.table.quantized and not margin_only:
             loss = (
                 0.1 * loss + F.relu(args.margin - class_margin(logits, target)).mean()
             )
