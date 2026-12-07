@@ -351,7 +351,7 @@ def main(reference):
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--bits", type=int, choices=(0, 4, 5, 6, 7), default=5)
-    parser.add_argument("--residual-bits", type=int, choices=(0, 4, 5, 6, 7, 8), default=0)
+    parser.add_argument("--residual-bits", type=int, choices=(0, 3, 4, 5, 6, 7, 8), default=0)
     parser.add_argument("--compact-indexes", action="store_true")
     parser.add_argument("--half-residual", action="store_true")
     parser.add_argument("--half-decoder", action="store_true")
