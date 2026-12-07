@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -91,6 +92,39 @@ def run(args, config, log):
     log.log(metrics, 1)
 
 
+def record_repack(args, config, log):
+    verified = json.loads((args.source / "scores.json").read_text())
+    if verified.get("verification") != {"CPUExecutionProvider": 0, "CUDAExecutionProvider": 0}:
+        raise ValueError("The original archive must have passed both providers")
+    if verified.get("points") != 5_504_940 or verified["metrics"]["final/E"] != 0:
+        raise ValueError("The original verification must cover the full training grid")
+
+    model = (args.source / "model.onnx").read_bytes()
+    destination = log.directory / "submission.zip"
+    shutil.copyfile(args.repacked, destination)
+    for path in (args.source / "submission.zip", destination):
+        with ZipFile(path) as archive:
+            if archive.namelist() != ["model.onnx"] or archive.read("model.onnx") != model:
+                raise ValueError(f"The archive {path.name} does not contain the verified ONNX")
+    (log.directory / "model.onnx").write_bytes(model)
+    size = destination.stat().st_size
+    metrics = verified["metrics"] | {
+        "final/size_mb": size / 1e6,
+        "final/S_space_zip": size / 1e6,
+        "final/zip_bytes": size,
+    }
+    result = verified | {
+        "metrics": metrics,
+        "zip_bytes": size,
+        "verified_exact_fit_below_limit": size < SIZE_LIMIT,
+        "source_run": args.source.name,
+        "source_onnx_sha256": hashlib.sha256(model).hexdigest(),
+        "repack_verification_revision": config["code_revision"],
+    }
+    log.save_json("scores.json", result)
+    log.log(metrics, 1)
+
+
 def main(reference):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -99,20 +133,31 @@ def main(reference):
     parser.add_argument("--device", choices=("cuda",), default="cuda")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8192)
+    parser.add_argument("--repacked", type=Path)
     args = parser.parse_args()
     source = json.loads((args.source / "config.json").read_text())
-    history = [json.loads(line) for line in (args.source / "metrics.jsonl").read_text().splitlines()]
-    if source.get("weight_format") != "instant-additive-grid" or history[-1].get(
-        "restore/errors_or_ties"
-    ) != 0 or Path(source["data"]).resolve() != args.data.resolve():
-        parser.error("Choose a zero-error exact-start export from the same training grid")
+    if Path(source["data"]).resolve() != args.data.resolve():
+        parser.error("Choose an export from the same training grid")
+    if args.repacked:
+        if source.get("track") != "overfitter" or source.get("split") != "full grid":
+            parser.error("Choose an already verified full-grid archive")
+    else:
+        history = [json.loads(line) for line in (args.source / "metrics.jsonl").read_text().splitlines()]
+        if source.get("weight_format") != "instant-additive-grid" or history[-1].get(
+            "restore/errors_or_ties"
+        ) != 0:
+            parser.error("Choose a zero-error exact-start export")
     with (args.source / "model.onnx").open("rb") as exported:
         checksum = hashlib.file_digest(exported, "sha256").hexdigest()
     config = {
         "source_run": args.source.name,
-        "source_code_revision": source["code_revision"],
+        "source_code_revision": (
+            source["source_code_revision"] if args.repacked else source["code_revision"]
+        ),
         "source_sha256": checksum,
         "data": str(args.data.resolve()),
+        "track": "overfitter",
+        "split": "full grid",
         "code_revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True
         ).strip(),
@@ -120,11 +165,14 @@ def main(reference):
             ["git", "-C", str(reference), "rev-parse", "HEAD"], text=True
         ).strip(),
     }
-    tag = f"overfitter-hashgrid-verify-q{source['bits']}"
+    tag = "overfitter-hashgrid-repack" if args.repacked else f"overfitter-hashgrid-verify-q{source['bits']}"
     log = RunLog(Path(os.environ["NEF_RUN_DIR"]), tag, config, "final/S", 1, upload=False)
     outcome = "failed"
     try:
-        run(args, config, log)
+        if args.repacked:
+            record_repack(args, config, log)
+        else:
+            run(args, config, log)
         outcome = "completed"
     finally:
         log.finish(outcome)
