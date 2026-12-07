@@ -43,7 +43,7 @@ GRID_SETTINGS = (
 
 
 class InstantWeights(SharedWeights):
-    def __init__(self, embedding, dimensions, low_channels, coarse_int8):
+    def __init__(self, embedding, dimensions, low_channels, coarse_int8, bits):
         support = torch.ones(
             len(embedding.weight), dtype=torch.bool, device=embedding.weight.device
         )
@@ -51,6 +51,7 @@ class InstantWeights(SharedWeights):
         self.dimensions = dimensions
         self.coarse_int8 = coarse_int8
         limits = self.limits[None, None, :].repeat(len(dimensions), 1, 1)
+        limits[..., :low_channels] = (1 << (bits - 1)) - 1
         limits[:coarse_int8] = 127
         self.limits = limits
 
@@ -139,7 +140,7 @@ class InstantGrid(nn.Module):
         embedding = nn.Embedding(sum(slots), args.features, device=device)
         nn.init.zeros_(embedding.weight)
         self.table = InstantWeights(
-            embedding, slots, args.low_channels, args.coarse_int8
+            embedding, slots, args.low_channels, args.coarse_int8, args.bits
         )
 
     def linear_index(self, vertices):
@@ -202,17 +203,22 @@ class InstantGrid(nn.Module):
 
 
 class MixedLevelRows(nn.Module):
-    """Keep 8-bit coarse levels and packed 4-bit fine levels in one row index."""
+    """Keep 8-bit coarse levels and packed fine levels in one row index."""
 
-    def __init__(self, codes, scale, boundary):
+    def __init__(self, codes, scale, boundary, bits=4):
         super().__init__()
         self.boundary = boundary
+        self.bits = bits
         self.width = codes.shape[1]
         self.address = SparseTable(codes, scale, bitmap=True, stride=4)
         self.coarse_rows = int(codes[:boundary].ne(0).any(1).sum())
         values = self.address.values
         self.register_buffer("coarse", values[: self.coarse_rows + 1])
         retained = torch.cat((values[:1], values[self.coarse_rows + 1 :]))
+        self.fine_rows = len(retained)
+        if bits == 3:
+            self.pack_three_bits(retained)
+            return
         digits = torch.nn.functional.pad(
             retained.int() + 7, (0, self.width % 2), value=7
         )
@@ -220,12 +226,30 @@ class MixedLevelRows(nn.Module):
         self.register_buffer("fine", (pairs[..., 0] + 16 * pairs[..., 1]).byte())
         self.register_buffer("divisors", torch.tensor([1, 16], dtype=torch.int32))
 
+    def pack_three_bits(self, retained):
+        digits = retained.flatten().int() + 3
+        digits = torch.nn.functional.pad(digits, (0, -len(digits) % 8))
+        offsets = 1 << (3 * torch.arange(8, dtype=torch.int32))
+        words = (digits.unflatten(0, (-1, 8)) * offsets).sum(1).int()
+        octets = (words[:, None] // torch.tensor([1, 256, 65536])) % 256
+        self.register_buffer("fine", torch.nn.functional.pad(octets.byte().flatten(), (0, 1)))
+        self.register_buffer("channels", torch.arange(self.width, dtype=torch.int32))
+        self.register_buffer("shifts", 1 << torch.arange(8, dtype=torch.int32))
+
+    def fine_codes(self, index):
+        if self.bits == 3:
+            bit = (index.unsqueeze(-1) * self.width + self.channels) * 3
+            offset = bit // 8
+            pair = self.fine[offset].int() + 256 * self.fine[offset + 1].int()
+            return (pair // self.shifts[bit % 8]) % 8 - 3
+        packed = self.fine[index].int().unsqueeze(-1)
+        digits = (packed // self.divisors) % 16
+        return digits.flatten(-2)[..., : self.width] - 7
+
     def rows(self, keys):
         index = self.address.index(keys)
         high = self.coarse[index.clamp_max(self.coarse_rows)].int()
-        packed = self.fine[(index - self.coarse_rows).clamp(0, len(self.fine) - 1)]
-        digits = (packed.int().unsqueeze(-1) // self.divisors) % 16
-        low = digits.flatten(-2)[..., : self.width] - 7
+        low = self.fine_codes((index - self.coarse_rows).clamp(0, self.fine_rows - 1))
         return torch.where((keys < self.boundary).unsqueeze(-1), high, low)
 
     def forward(self, keys):
@@ -270,9 +294,9 @@ def fit(args, config, log):
     codes = grid.table.int8().cpu()
     active = int(codes.ne(0).any(1).sum())
     log.log({"train/packed_nonzero_rows": active}, step)
-    if args.coarse_int8:
+    if args.coarse_int8 or args.bits == 3:
         boundary = int(grid.offsets.flatten()[args.coarse_int8])
-        packed = MixedLevelRows(codes, grid.table.scale.cpu(), boundary).to(device)
+        packed = MixedLevelRows(codes, grid.table.scale.cpu(), boundary, args.bits).to(device)
     else:
         packed = PackedChannels(codes, grid.table.scale.cpu(), args.low_channels).to(
             device
@@ -297,7 +321,7 @@ def main(reference):
     parser.add_argument("--fine-levels", type=int, default=0)
     parser.add_argument("--levels", type=int, default=16)
     parser.add_argument("--features", type=int, default=2)
-    parser.add_argument("--bits", type=int, choices=(4, 8), default=4)
+    parser.add_argument("--bits", type=int, choices=(3, 4, 8), default=4)
     parser.add_argument("--coarse-int8", type=int, default=0)
     parser.add_argument(
         "--space", choices=("xyz", "lonlat", "equalarea"), default="xyz"
@@ -345,9 +369,9 @@ def main(reference):
         parser.error("Use a finite nonnegative rate weight")
     if not 0 <= args.coarse_int8 < args.levels or (args.bits == 8 and args.coarse_int8):
         parser.error(
-            "Reserve a proper subset of coarse levels at INT8 on a four-bit grid"
+            "Reserve a proper subset of coarse levels at INT8 on a sub-byte grid"
         )
-    args.low_channels = args.features if args.bits == 4 else 0
+    args.low_channels = args.features if args.bits < 8 else 0
     config = {
         **vars(args),
         "data": str(args.data.resolve()),
