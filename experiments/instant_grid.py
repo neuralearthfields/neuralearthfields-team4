@@ -22,6 +22,7 @@ from torch import nn
 from nef.train import interrupt
 
 from .implicit_overfitter import sphere_coordinates
+from .instant_recovery import polish, recover_precision
 from .narrow_hash import PackedChannels, SharedWeights, score_model, train_field
 
 
@@ -256,6 +257,24 @@ class MixedLevelRows(nn.Module):
         return self.rows(keys).float() * self.address.scale
 
 
+class ResidualRows(nn.Module):
+    """Store low-bit features with sparse corrections on the same integer lattice."""
+
+    def __init__(self, base, residual, scale, boundary, bits, factor):
+        super().__init__()
+        self.base = MixedLevelRows(base, scale, boundary, bits)
+        self.correction = SparseTable(residual, scale, bitmap=True, stride=4)
+        self.boundary = boundary
+        self.factor = factor
+
+    def rows(self, keys):
+        multiplier = 1 + (keys >= self.boundary).int() * (self.factor - 1)
+        return self.base.rows(keys) * multiplier.unsqueeze(-1) + self.correction.rows(keys)
+
+    def forward(self, keys):
+        return self.rows(keys).float() * self.correction.scale
+
+
 def fit(args, config, log):
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
@@ -285,12 +304,13 @@ def fit(args, config, log):
                 state[name] = model.state_dict()[name]
             model.load_state_dict(state)
     print(f"Learned rows per level: {grid.table.dimensions}", flush=True)
+    coords, labels = train.coords.to(device), train.targets.to(device)
     with TemporaryDirectory(prefix="nef-instant-grid-") as directory:
         checkpoint = Path(directory) / "best.pt"
         step = train_field(
             model,
-            train.coords.to(device),
-            train.targets.to(device),
+            coords,
+            labels,
             args,
             log,
             checkpoint,
@@ -302,16 +322,33 @@ def fit(args, config, log):
             shutil.copyfile(checkpoint.with_name("float.pt"), floating / "best.pt")
             log.save_json("floating/config.json", config | {"checkpoint_quantized": False})
     log.save_json("config.json", config)
-    codes = grid.table.int8().cpu()
+    if args.polish_sweeps:
+        codes, step = polish(model, coords, labels, args, log, step)
+    else:
+        codes = grid.table.int8()
+    scale = grid.table.scale.cpu()
+    residual = None
+    if args.residual_bits:
+        boundary = int(grid.offsets.flatten()[args.residual_coarse_int8])
+        residual, step = recover_precision(
+            model, codes, coords, labels, boundary, args, log, step
+        )
+        if residual is None:
+            print("Source still has errors. Exporting the measured INT8 fit.", flush=True)
     active = int(codes.ne(0).any(1).sum())
     log.log({"train/packed_nonzero_rows": active}, step)
-    if args.coarse_int8 or args.bits == 3:
+    codes = codes.cpu()
+    if residual is not None:
+        base, correction, codes, factor = residual
+        codes = codes.cpu()
+        packed = ResidualRows(
+            base.cpu(), correction.cpu(), scale, boundary, args.residual_bits, factor
+        ).to(device)
+    elif args.coarse_int8 or args.bits == 3:
         boundary = int(grid.offsets.flatten()[args.coarse_int8])
-        packed = MixedLevelRows(codes, grid.table.scale.cpu(), boundary, args.bits).to(device)
+        packed = MixedLevelRows(codes, scale, boundary, args.bits).to(device)
     else:
-        packed = PackedChannels(codes, grid.table.scale.cpu(), args.low_channels).to(
-            device
-        )
+        packed = PackedChannels(codes, scale, args.low_channels).to(device)
     for keys in torch.arange(len(codes)).split(131072):
         if not torch.equal(
             packed.rows(keys.to(device)).cpu().to(torch.int8), codes[keys]
@@ -353,6 +390,11 @@ def main(reference):
     parser.add_argument("--rate-weight", type=float, default=0)
     parser.add_argument("--resume-grid", type=Path)
     parser.add_argument("--save-float", action="store_true")
+    parser.add_argument("--polish-sweeps", type=int, default=0)
+    parser.add_argument("--polish-limit", type=int, default=65536)
+    parser.add_argument("--residual-bits", type=int, choices=(3, 4))
+    parser.add_argument("--residual-rounds", type=int, default=30)
+    parser.add_argument("--residual-coarse-int8", type=int)
     parser.add_argument("--steps", type=int, default=1_000_000)
     parser.add_argument("--scan-every", type=int, default=2000)
     parser.add_argument("--margin", type=float, default=0.08)
@@ -379,6 +421,16 @@ def main(reference):
         parser.error("Allocate time for quantized fitting and warm up new grids")
     if not math.isfinite(args.rate_weight) or args.rate_weight < 0:
         parser.error("Use a finite nonnegative rate weight")
+    if args.polish_sweeps < 0 or args.polish_limit < 1:
+        parser.error("Use a nonnegative recovery budget and a positive batch limit")
+    if args.residual_coarse_int8 is None:
+        args.residual_coarse_int8 = min(6, args.levels - 1)
+    if args.residual_bits and (
+        args.bits != 8
+        or args.residual_rounds < 2
+        or not 0 <= args.residual_coarse_int8 < args.levels
+    ):
+        parser.error("Selective precision recovery starts from an INT8 grid")
     if not 0 <= args.coarse_int8 < args.levels or (args.bits == 8 and args.coarse_int8):
         parser.error(
             "Reserve a proper subset of coarse levels at INT8 on a sub-byte grid"
@@ -425,7 +477,7 @@ def main(reference):
         prefix,
         config,
         "final/S",
-        args.steps,
+        args.steps + args.polish_sweeps + (args.residual_rounds if args.residual_bits else 0),
         upload=False,
     )
     outcome = "failed"
