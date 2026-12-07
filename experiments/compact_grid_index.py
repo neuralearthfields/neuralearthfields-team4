@@ -33,7 +33,6 @@ def compact_index(model):
     prefix = "derived_grid_index_"
     constants = {
         "popcount": POPCOUNT,
-        "pages_shape": np.array([-1, 4, 4], dtype=np.int64),
         "flat_shape": np.array([-1], dtype=np.int64),
         "axis_0": np.array(0, dtype=np.int64),
         "axis_1": np.array(1, dtype=np.int64),
@@ -45,19 +44,27 @@ def compact_index(model):
     for mask, value in arrays.items():
         if not (mask.endswith(".mask") and value.dtype == np.uint8 and value.ndim == 1 and len(value) % 16 == 0):
             continue
-        counts = POPCOUNT[value].reshape(-1, 4, 4).sum(axis=2)
-        before = (counts.cumsum(axis=1) - counts).astype(np.uint8).flatten()
-        counts_by_page = counts.sum(axis=1)
+        counts_by_page = POPCOUNT[value].reshape(-1, 16).sum(axis=1)
         start = (counts_by_page.cumsum() - counts_by_page).astype(np.int32)
-        before_names = [name for name in match_array(arrays, before) if name not in regenerated]
         start_names = [name for name in match_array(arrays, start) if name not in regenerated]
-        if not before_names or not start_names:
+        if not start_names:
             continue
+        for stride in (4, 8, 2, 1, 16):
+            groups = 16 // stride
+            counts = POPCOUNT[value].reshape(-1, groups, stride).sum(axis=2)
+            before = (counts.cumsum(axis=1) - counts).astype(np.uint8).flatten()
+            before_names = [name for name in match_array(arrays, before) if name not in regenerated]
+            if before_names:
+                break
+        if not before_names:
+            continue
+        shape_name = f"pages_shape_{stride}"
+        constants[shape_name] = np.array([-1, groups, stride], dtype=np.int64)
         p = f"{prefix}{len(regenerated)}_"
         nodes.extend([
             make_node("Cast", [mask], [p + "mask64"], to=TensorProto.INT64),
             make_node("Gather", [prefix + "popcount", p + "mask64"], [p + "counts"]),
-            make_node("Reshape", [p + "counts", prefix + "pages_shape"], [p + "pages"]),
+            make_node("Reshape", [p + "counts", prefix + shape_name], [p + "pages"]),
             make_node("ReduceSum", [p + "pages", prefix + "axes_2"], [p + "groups"], keepdims=0),
             make_node("CumSum", [p + "groups", prefix + "axis_1"], [p + "before"], exclusive=1),
             make_node("Cast", [p + "before"], [p + "before8"], to=TensorProto.UINT8),
@@ -82,6 +89,44 @@ def compact_index(model):
     return len(regenerated), removed_bytes
 
 
+def store_half(model, residual, decoder):
+    graph = model.graph
+    arrays = {value.name: to_array(value) for value in graph.initializer}
+    selected = set()
+    if residual:
+        mask = arrays["0.grid.table.precise.mask"]
+        rows = int(POPCOUNT[mask].sum()) + 1
+        (name,) = [name for name, value in arrays.items()
+                   if value.shape == (rows, 4) and value.dtype == np.float32]
+        selected.add(name)
+    if decoder:
+        selected.update(name for name, value in arrays.items()
+                        if name.startswith(("0.base.1.", "0.readout."))
+                        and value.dtype == np.float32 and name.endswith((".bias", ".weight")))
+    if not selected:
+        return 0
+
+    nodes = []
+    initializers = []
+    for initializer in graph.initializer:
+        if initializer.name in selected:
+            name = initializer.name
+            compact = name + "_half_storage"
+            value = arrays[name].astype(np.float16)
+            if not np.isfinite(value).all():
+                raise ValueError(f"Half precision overflowed in {name}")
+            initializers.append(from_array(value, compact))
+            nodes.append(make_node("Cast", [compact], [name], to=TensorProto.FLOAT))
+        else:
+            initializers.append(initializer)
+    graph.ClearField("initializer")
+    graph.initializer.extend(initializers)
+    nodes.extend(graph.node)
+    graph.ClearField("node")
+    graph.node.extend(nodes)
+    return len(selected)
+
+
 def main(reference):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -92,11 +137,18 @@ def main(reference):
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--zopfli", action="store_true")
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--half-residual", action="store_true")
+    parser.add_argument("--half-decoder", action="store_true")
+    parser.add_argument("--cpu-verified-source", action="store_true")
     args = parser.parse_args()
     scores = json.loads((args.source / "scores.json").read_text())
     source = json.loads((args.source / "config.json").read_text())
     data = args.data.resolve()
-    if (scores.get("verification") != {"CPUExecutionProvider": 0, "CUDAExecutionProvider": 0}
+    required = {"CPUExecutionProvider": 0}
+    if not args.cpu_verified_source:
+        required["CUDAExecutionProvider"] = 0
+    verified = scores.get("verification", {})
+    if (not required.items() <= verified.items() or any(verified.values())
         or scores.get("points") != 5_504_940 or Path(source["data"]).resolve() != data):
         parser.error("The input must be an exact model verified on the same full grid")
 
@@ -111,6 +163,7 @@ def main(reference):
         "reference_revision": subprocess.check_output(
             ["git", "-C", str(reference), "rev-parse", "HEAD"], text=True
         ).strip(),
+        "half_residual": args.half_residual, "half_decoder": args.half_decoder,
     }
     log = RunLog(Path(os.environ["NEF_RUN_DIR"]), "overfitter-compact-grid-index",
                  config, "final/S", 1, upload=False)
@@ -119,6 +172,9 @@ def main(reference):
         model = onnx.load_model_from_string(contents)
         count, saved = compact_index(model)
         print(f"Regenerated {count} index arrays from bitmaps, omitting {saved:,} raw bytes", flush=True)
+        half = store_half(model, args.half_residual, args.half_decoder)
+        if half:
+            print(f"Stored {half} learned weight tensors in FP16 with FP32 arithmetic", flush=True)
         onnx.helper.set_model_props(model, {"git_commit": revision, "source_onnx_sha256": digest})
         path = log.directory / "model.onnx"
         onnx.save(model, path)
