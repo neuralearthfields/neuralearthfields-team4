@@ -4,9 +4,11 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -128,7 +130,32 @@ class PackedChannels(nn.Module):
         return self.rows(keys).float() * self.address.scale
 
 
-def train_field(model, coords, labels, args, log):
+@torch.no_grad()
+def choose_low_precision_channels(model):
+    grid, readout = model
+    table = grid.table
+    width = table.weight.shape[1]
+    weights = table.weight.unflatten(0, (table.levels, -1))
+    support = table.active.unflatten(0, (table.levels, -1))
+    readout_columns = readout[0].weight.unflatten(-1, (table.levels, width))
+    orders = []
+    for level, values in enumerate(weights):
+        used = values[support[level]]
+        scale = torch.quantile(used.abs(), 0.997, dim=0).clamp_min(1e-8) / 7
+        rounded = (used / scale).round().clamp(-7, 7) * scale
+        impact = (rounded - used).square().mean(0) * readout_columns[
+            :, level
+        ].square().sum(0)
+        order = impact.argsort()
+        values.copy_(values.index_select(1, order))
+        readout_columns[:, level].copy_(
+            readout_columns[:, level].index_select(1, order)
+        )
+        orders.append(order.tolist())
+    return orders
+
+
+def train_field(model, coords, labels, args, log, checkpoint):
     grid, readout = model
     weight_optimizer = torch.optim.SparseAdam([grid.table.weight], lr=0.004)
     head_optimizer = torch.optim.AdamW(readout.parameters(), lr=0.0005, fused=True)
@@ -138,11 +165,16 @@ def train_field(model, coords, labels, args, log):
         elapsed = (monotonic() - started) / 60
         finished = step == args.steps or elapsed >= args.fit_minutes
         if not grid.table.quantized and (elapsed >= args.float_minutes or finished):
-            if (log.directory / "best.pt").exists():
-                model.load_state_dict(
-                    torch.load(log.directory / "best.pt", weights_only=True)
-                )
+            if checkpoint.exists():
+                model.load_state_dict(torch.load(checkpoint, weights_only=True))
+            if 0 < args.low_channels < args.features:
+                orders = choose_low_precision_channels(model)
+                log.config["low_precision_channels_by_level"] = [
+                    order[: args.low_channels] for order in orders
+                ]
             grid.table.prepare_quantization()
+            weight_optimizer.state.clear()
+            head_optimizer.state.clear()
             weight_optimizer.param_groups[0]["lr"] = 0.0015
             head_optimizer.param_groups[0]["lr"] = 0.00015
             best = (len(labels) + 1, len(labels) + 1)
@@ -160,9 +192,7 @@ def train_field(model, coords, labels, args, log):
             )
             if (errors, len(hard)) < best:
                 best = (errors, len(hard))
-                pending = log.directory / "best.pt.tmp"
-                torch.save(model.state_dict(), pending)
-                pending.replace(log.directory / "best.pt")
+                torch.save(model.state_dict(), checkpoint)
             if grid.table.quantized and not len(hard):
                 break
         if finished:
@@ -187,7 +217,7 @@ def train_field(model, coords, labels, args, log):
         loss.backward()
         weight_optimizer.step()
         head_optimizer.step()
-    model.load_state_dict(torch.load(log.directory / "best.pt", weights_only=True))
+    model.load_state_dict(torch.load(checkpoint, weights_only=True))
     return step
 
 
@@ -214,9 +244,26 @@ def fit(args, config, log):
         target[0].table, active, len(table.scale), args.low_channels
     )
     del source, table
-    step = train_field(
-        target, train.coords.to(device), train.targets.to(device), args, log
-    )
+    if args.resume_training:
+        state = torch.load(args.resume_training, map_location=device, weights_only=True)
+        del state["0.table.limits"], state["0.table.scale"]
+        missing, unexpected = target.load_state_dict(state, strict=False)
+        if set(missing) != {"0.table.limits", "0.table.scale"} or unexpected:
+            raise ValueError(
+                "The continuation checkpoint does not match the narrowed field"
+            )
+    with TemporaryDirectory(prefix="nef-narrow-") as directory:
+        checkpoint = Path(directory) / "best.pt"
+        step = train_field(
+            target,
+            train.coords.to(device),
+            train.targets.to(device),
+            args,
+            log,
+            checkpoint,
+        )
+        shutil.copyfile(checkpoint, log.directory / "best.pt")
+    log.save_json("config.json", config)
     fitted = target[0].table
     codes = fitted.int8().cpu()
     packed = PackedChannels(codes, fitted.scale.cpu(), args.low_channels).to(device)
@@ -272,6 +319,7 @@ def main(reference):
     parser.add_argument("--float-minutes", type=float, default=15)
     parser.add_argument("--scan-every", type=int, default=2000)
     parser.add_argument("--steps", type=int, default=1_000_000)
+    parser.add_argument("--resume-training", type=Path)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     config = json.loads((args.source / "config.json").read_text())
@@ -305,7 +353,9 @@ def main(reference):
         data=str(Path(os.environ["NEF_DATA_DIR"]).resolve()),
         weight_format="narrow-packed-channels",
         compression={
-            key: value for key, value in vars(args).items() if key != "source"
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+            if key != "source"
         },
     )
     signal.signal(signal.SIGTERM, interrupt)
