@@ -34,7 +34,17 @@ The runner uses CUDA by default. To request one GPU from Slurm, run this from th
 sbatch experiments/run.sbatch wrap_mlp
 ```
 
-The job prints the report path to `slurm-<job-id>.out`. Pass `--steps 10` for a short training run or `--nearest-neighbour` to also compute the 1-nearest-neighbour reference. The runner reads the notebook's WorldCover files in `data/` and downloads them if missing. Use `--data` to point to a shared copy.
+The batch job prints the report path to `slurm-<job-id>.out`. For an interactive GPU shell, run `uv sync` and request the same resources from the repository root on the login node.
+
+```sh
+srun --partition=mlgpu_devel --gres=gpu:1 --cpus-per-task=4 \
+  --mem=12G --time=01:00:00 --pty bash
+
+# Inside the GPU allocation
+OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK" .venv/bin/python -u -m experiments wrap_mlp --steps 10
+```
+
+Pass `--steps 10` for a short training run or `--nearest-neighbour` to also compute the 1-nearest-neighbour reference. The runner reads the notebook's WorldCover files in `data/` and downloads them if missing. Use `--data` to point to a shared copy.
 
 Training and validation gather whole batches from tensors. On CUDA, the runner stages both datasets once and shuffles training rows on the GPU. The tensors use about 84 MiB of GPU memory and the shuffle uses another 42 MiB. Pass `--no-data-on-gpu` or set `data_on_gpu=False` in a trial to gather batches from CPU memory while training on CUDA. Use `--device cpu` to train on CPU.
 
@@ -63,6 +73,14 @@ One ONNX file with input `coords` (float32 `[batch, 2]`, longitude/latitude in d
 
 ## Submitting
 
-The notebook's last section uploads `outputs/submission.zip` to the [competition](https://huggingface.co/spaces/taylor-geospatial/neural-earth-fields-competition) and waits for its scores, so you don't have to download the ZIP and use the web page. It needs a Hugging Face account registered for the hackathon and a token from [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) ("Read" is enough): in Colab save it as the secret `HF_TOKEN`; locally run `hf auth login` once, or paste it when the notebook asks. Give each submission a new name and log it against the commit that produced it.
+From the repository root, open the submission picker in a terminal.
+
+```sh
+uv run python -m experiments submissions
+```
+
+The picker lists local ZIPs newest first, with their saved held-out accuracy, training mistakes, estimated overfitter score, and file size. Select a number, enter a unique leaderboard name, and confirm the upload. Use `--list` to browse without prompts, or `--output /path/to/runs` to scan a different output directory. The picker can run from a login node or any terminal with access to the ZIPs and the competition Space.
+
+To upload, sign in with `uv run hf auth login` or set `HF_TOKEN` for a Hugging Face account registered for the hackathon. A read token is enough. The notebook also supports uploads when you set `submit_to_huggingface = True` in `Config` and run the Submit cells. [Competition](https://huggingface.co/spaces/taylor-geospatial/neural-earth-fields-competition) · [Hugging Face tokens](https://huggingface.co/settings/tokens)
 
 Data: ESA WorldCover 10 m 2021 v200, © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

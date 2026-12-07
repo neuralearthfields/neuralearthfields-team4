@@ -1,15 +1,25 @@
 import argparse
+import sys
 from pathlib import Path
 
 
 def main():
     root = Path(__file__).resolve().parent
+    if sys.argv[1:2] == ["submissions"]:
+        from ._submissions import main as submissions_main
+
+        submissions_main(sys.argv[2:], default_output=root.parent / "outputs")
+        return
+
     trials = sorted(
         path.stem
         for path in root.glob("*.py")
         if path.stem.isidentifier() and not path.stem.startswith("_")
     )
-    parser = argparse.ArgumentParser(description="Train and score a WorldCover trial.")
+    parser = argparse.ArgumentParser(
+        description="Train and score a WorldCover trial.",
+        epilog="Run python -m experiments submissions to browse and upload local ZIPs.",
+    )
     parser.add_argument("trial", nargs="?", choices=trials)
     parser.add_argument("--list", action="store_true", help="list the trial files")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
