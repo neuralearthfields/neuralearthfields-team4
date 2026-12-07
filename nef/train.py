@@ -1,15 +1,24 @@
 """Train the coordinate-only INT8 model through the Marvin dispatcher."""
 
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import nef
 from experiments._regional_field import run_regional
 from experiments.implicit_overfitter import PRECISIONS, build_parser, run
 
 
 def main():
+    if "--instant-grid" in sys.argv:
+        sys.argv.remove("--instant-grid")
+        reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"
+        nef.__path__.insert(0, str(reference / "nef"))
+        from experiments.instant_grid import main as grid_main
+
+        return grid_main(reference)
     parser = build_parser()
     parser.add_argument("--track", choices=("overfitter",), required=True)
     parser.add_argument("--experts", type=int, default=0)
