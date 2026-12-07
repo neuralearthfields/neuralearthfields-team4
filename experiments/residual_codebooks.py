@@ -44,6 +44,11 @@ def read_product_weights(model, path, config, *, include_encoding=False):
     weights = {
         item.name: onnx.numpy_helper.to_array(item) for item in graph.initializer
     }
+    if "0.0.table.address.mask" in weights:
+        # A probability export wraps the trained lookup and decoder in Softmax.
+        weights = {
+            name.removeprefix("0."): value for name, value in weights.items()
+        }
     active = np.unpackbits(weights["0.table.address.mask"], bitorder="little")[
         :table_length
     ]

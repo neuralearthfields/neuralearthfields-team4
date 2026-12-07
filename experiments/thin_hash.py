@@ -13,6 +13,7 @@ import onnx
 import torch
 from nef.data import load_worldcover
 from nef.export import export_model
+from nef.int8_refine import refine_readout
 from nef.models.hash_grid import HashConfig
 from nef.product_weights import ProductTable
 from nef.prune import restore_keys
@@ -115,7 +116,19 @@ def fit(args, config, log):
         model, args.source / "model.onnx", config, include_encoding=True
     )
     model.to(device).eval().requires_grad_(False)
-    step = thin(model, train.coords.to(device), train.targets.to(device), args, log)
+    coords, targets = train.coords.to(device), train.targets.to(device)
+    step = thin(model, coords, targets, args, log) if args.cycles else 0
+    if args.readout_updates:
+        previous = {
+            name: value.detach().clone()
+            for name, value in model[1][-1].state_dict().items()
+        }
+        step = refine_readout(
+            model, coords, targets, step, step + args.readout_updates,
+            16384, args.margin, log,
+        )
+        if (margins(model, coords, targets, 16384) <= 0).any():
+            model[1][-1].load_state_dict(previous)
     codes = table.codes.cpu()
     if args.granularity == "group":
         empty = codes.unflatten(-1, (-1, args.group)).eq(0).all(-1)
@@ -170,6 +183,7 @@ def main(reference):
     parser.add_argument("--granularity", choices=("row", "group"), default="row")
     parser.add_argument("--fraction", type=float, default=0.65)
     parser.add_argument("--cycles", type=int, default=6)
+    parser.add_argument("--readout-updates", type=int, default=0)
     parser.add_argument("--recovery", type=int, default=7)
     parser.add_argument("--margin", type=float, default=0.004)
     parser.add_argument("--batch", type=int, default=512)
@@ -187,7 +201,9 @@ def main(reference):
         parser.error("Provide a verified exact eight-bit row-product field")
     if (
         not 0 < args.fraction < 1
-        or args.cycles <= 0
+        or args.cycles < 0
+        or args.readout_updates < 0
+        or (not args.cycles and not args.readout_updates)
         or args.recovery < 3
         or args.margin < 0.001
     ):
@@ -216,7 +232,7 @@ def main(reference):
         prefix,
         config,
         "final/S",
-        args.cycles * 8 * (args.recovery + 1),
+        args.cycles * 8 * (args.recovery + 1) + args.readout_updates,
         upload=False,
     )
     outcome = "failed"
