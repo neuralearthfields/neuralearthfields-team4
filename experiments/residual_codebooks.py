@@ -83,7 +83,7 @@ def read_product_weights(model, path, config):
 
 
 @torch.no_grad()
-def fit_books(table, base_bits, detail_bits):
+def fit_books(table, base_bits, detail_bits, decoder_weight=None):
     levels, _, channels = table.scale.shape
     rows = table.codes.reshape(levels, -1, channels)
     base_ids = rows.new_zeros(rows.shape[:2], dtype=torch.uint8)
@@ -92,8 +92,14 @@ def fit_books(table, base_bits, detail_bits):
     for level, values in enumerate(rows):
         used = values.ne(0).any(1).nonzero().flatten()
         original = values[used]
+        weights = None
+        if decoder_weight is not None:
+            weights = (
+                decoder_weight.unflatten(-1, (levels, channels))[:, level]
+                * table.scale[level]
+            )
         base, ids = learn_book(
-            original, torch.eye(channels, device=values.device), 2**base_bits
+            original, codebook_metric(values, channels, weights), 2**base_bits
         )
         base_ids[level, used] = ids
         base_vectors = base[ids.long()].int().unflatten(-1, (2, 4))
@@ -101,9 +107,12 @@ def fit_books(table, base_bits, detail_bits):
         residual = (subvectors - base_vectors).clamp(-127, 127)
         books = []
         for group in range(2):
+            local = (
+                weights[:, group * 4 : (group + 1) * 4] if weights is not None else None
+            )
             book, ids = learn_book(
                 residual[:, group],
-                torch.eye(4, device=values.device),
+                codebook_metric(values, 4, local),
                 2**detail_bits - 1,
             )
             book = torch.cat((torch.zeros_like(book[:1]), book))
@@ -122,6 +131,14 @@ def fit_books(table, base_bits, detail_bits):
         base_ids.flatten(),
         detail_ids.flatten(0, 1),
     )
+
+
+def codebook_metric(rows, width, weights):
+    if weights is None:
+        return torch.eye(width, device=rows.device)
+    eigenvalues, directions = torch.linalg.eigh(weights.T @ weights)
+    relative = eigenvalues / eigenvalues.max().clamp_min(1e-8)
+    return directions * relative.clamp_min(1e-8).sqrt()
 
 
 def adjust_codes(model, coords, labels, center_rows, detail_books, detail_ids, target):
@@ -257,8 +274,9 @@ def fit(args, config, log):
     original = table.codes.clone()
     coords, labels = train.coords.to(device), train.targets.to(device)
     target = (margins(model, coords, labels, 16384) * 0.8).clamp(0.001, args.margin)
+    weight = model[1][0].weight if args.metric == "decoder" else None
     base, detail, base_ids, detail_ids = fit_books(
-        table, args.base_bits, args.detail_bits
+        table, args.base_bits, args.detail_bits, weight
     )
     center_rows = base[
         torch.arange(len(base), device=device)[:, None],
@@ -375,6 +393,7 @@ def main(reference):
     parser.add_argument("source", type=Path)
     parser.add_argument("--base-bits", choices=(6, 8), type=int, default=8)
     parser.add_argument("--detail-bits", choices=(4, 6, 8), type=int, default=4)
+    parser.add_argument("--metric", choices=("euclidean", "decoder"), default="decoder")
     parser.add_argument("--code-updates", type=int, default=18)
     parser.add_argument("--rounds", type=int, default=130)
     parser.add_argument("--exhaustive-after", type=int, default=110)
