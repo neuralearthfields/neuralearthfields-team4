@@ -97,7 +97,7 @@ def polish(model, coords, labels, args, log, start):
     return best_codes, step
 
 
-def restore_rows(model, exact, coords, labels, exhaustive):
+def restore_rows(model, exact, coords, labels, exhaustive, base=None):
     grid, decoder = model
     keys, weights = grid.stencil(coords)
     table = grid.table
@@ -107,7 +107,10 @@ def restore_rows(model, exact, coords, labels, exhaustive):
         rows = table.codes[keys].float().requires_grad_()
         delta = exact[keys].float() - rows.detach()
         features = grid.interpolate(coords, rows * table.scale, weights)
-        loss = class_margin(decoder(features), labels).sum()
+        logits = decoder(features)
+        if base is not None:
+            logits = logits + base(coords)
+        loss = class_margin(logits, labels).sum()
         (gradient,) = torch.autograd.grad(loss, rows)
         eligible = delta.ne(0).any(-1)
         gain = (gradient * delta).sum(-1).masked_fill(~eligible, -torch.inf)
