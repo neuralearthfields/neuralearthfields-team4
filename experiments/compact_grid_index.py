@@ -130,8 +130,9 @@ def store_half(model, residual, decoder):
 def main(reference):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--track", choices=("overfitter",), required=True)
+    configured_data = os.environ.get("NEF_DATA_DIR")
+    parser.add_argument("--data", type=Path, default=configured_data, required=not configured_data)
+    parser.add_argument("--track", choices=("overfitter",), default="overfitter")
     parser.add_argument("--device", choices=("cuda",), default="cuda")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8192)
