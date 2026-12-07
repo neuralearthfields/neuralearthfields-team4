@@ -70,14 +70,55 @@ def train_weight(weight, precision, cluster_steps):
 
 def load_weights(model, path, device):
     state = torch.load(path, map_location=device, weights_only=True)
+    for name, layer in model.named_modules():
+        key = f"{name}.prune_mask"
+        if key in state and not hasattr(layer, "prune_mask"):
+            layer.register_buffer("prune_mask", torch.ones_like(state[key]))
     missing, unexpected = model.load_state_dict(state, strict=False)
-    if any(not key.endswith(".cluster_steps") for key in (*missing, *unexpected)):
+    optional = (".cluster_steps", ".prune_mask")
+    if any(not key.endswith(optional) for key in (*missing, *unexpected)):
         raise ValueError(f"{path} does not match the model architecture")
+
+
+class GradualPruning:
+    def __init__(self, model, args):
+        if not 0 <= args.sparsity < 1:
+            raise ValueError("Sparsity must be in [0, 1)")
+        if args.sparsity and not 0 <= args.prune_start < args.prune_end:
+            raise ValueError("Pruning must start before it ends")
+        self.layers = list(model.layers[1:-1]) if args.sparsity else []
+        self.target = args.sparsity
+        self.start = args.prune_start
+        self.end = args.prune_end
+        self.fraction = 0.0
+        for layer in self.layers:
+            layer.register_buffer(
+                "prune_mask", torch.ones_like(layer.weight, dtype=torch.bool)
+            )
+
+    @torch.no_grad()
+    def update(self, step):
+        if not self.layers or step <= self.start or self.fraction >= self.target:
+            return False
+        progress = min(1.0, (step - self.start) / (self.end - self.start))
+        self.fraction = self.target * (1 - (1 - progress) ** 3)
+        for layer in self.layers:
+            count = int(layer.weight.shape[-1] * self.fraction)
+            if count:
+                weights = layer.weight.abs().masked_fill(~layer.prune_mask, -1.0)
+                remove = weights.topk(count, dim=-1, largest=False).indices
+                layer.prune_mask.scatter_(-1, remove, False)
+        return True
+
+
+def masked_weight(layer):
+    mask = getattr(layer, "prune_mask", None)
+    return layer.weight if mask is None else layer.weight * mask
 
 
 class QuantizedLinear(nn.Linear):
     def forward(self, features):
-        weight = train_weight(self.weight, self.precision, self.cluster_steps)
+        weight = train_weight(masked_weight(self), self.precision, self.cluster_steps)
         return F.linear(features, weight, self.bias)
 
 
@@ -85,7 +126,7 @@ class PackedWeight(nn.Module):
     def __init__(self, layer):
         super().__init__()
         centers = cluster_values(layer.cluster_steps)
-        codes, scale = quantize(layer.weight.detach(), layer.precision, centers)
+        codes, scale = quantize(masked_weight(layer).detach(), layer.precision, centers)
         self.inputs = codes.shape[-1]
         self.precision = layer.precision
         if self.precision != "int8":
@@ -316,6 +357,7 @@ def run(args):
         args.activation,
         args.precision,
     ).to(device)
+    pruning = GradualPruning(model, args)
     if args.resume:
         load_weights(model, args.resume, device)
     optimizer = torch.optim.AdamW(
@@ -334,6 +376,9 @@ def run(args):
             args.fit_minutes and monotonic() - started >= 60 * args.fit_minutes
         )
         if step % args.scan_every == 0 or finished:
+            if pruning.update(step):
+                best = len(labels) + 1
+                print(f"Pruned {pruning.fraction:.1%} of hidden weights", flush=True)
             errors, margins = scan(model, coords, labels, args.batch_size)
             low = int((margins < TARGET_MARGIN).sum())
             print(f"Step {step:,}: E={errors:,}, low margins={low:,}", flush=True)
@@ -390,6 +435,9 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--fit-minutes", type=float, default=0)
+    parser.add_argument("--sparsity", type=float, default=0)
+    parser.add_argument("--prune-start", type=int, default=30_000)
+    parser.add_argument("--prune-end", type=int, default=175_000)
     parser.add_argument(
         "--train-limit", type=int, default=0, help="cap rows for a smoke test"
     )
