@@ -60,6 +60,10 @@ def run(args, config, log):
     })
     path = log.directory / "model.onnx"
     onnx.save(graph, path)
+    score_archive(args, config, log, path)
+
+
+def score_archive(args, config, log, path, step=1):
     onnx.checker.check_model(str(path))
     archive = log.directory / "submission.zip"
     with ZipFile(archive, "w", ZIP_DEFLATED, compresslevel=9) as package:
@@ -89,7 +93,7 @@ def run(args, config, log):
             not any(verification.values()) and archive.stat().st_size < SIZE_LIMIT
         ),
     })
-    log.log(metrics, 1)
+    log.log(metrics, step)
 
 
 def record_repack(args, config, log):

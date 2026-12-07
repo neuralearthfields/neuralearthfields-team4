@@ -12,6 +12,13 @@ from experiments.implicit_overfitter import PRECISIONS, build_parser, run
 
 
 def main():
+    if "--compress-exact-grid" in sys.argv:
+        sys.argv.remove("--compress-exact-grid")
+        reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"
+        nef.__path__.insert(0, str(reference / "nef"))
+        from experiments.exact_grid_codebooks import main as compress_main
+
+        return compress_main(reference)
     if "--verify-grid" in sys.argv:
         sys.argv.remove("--verify-grid")
         reference = Path(os.environ["NEF_RUN_DIR"]).parents[2] / "efficiency-marvin"
