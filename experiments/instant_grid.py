@@ -183,12 +183,22 @@ class InstantGrid(nn.Module):
         )
         return key + self.offsets, interpolation.unsqueeze(-1)
 
-    def forward(self, coords):
-        keys, weights = self.stencil(coords)
-        features = (self.table(keys) * weights).sum(dim=2).flatten(1)
+    def interpolate(self, coords, rows, weights):
+        features = (rows * weights).sum(dim=2).flatten(1)
         if self.coordinate_skip:
             features = torch.cat((features, sphere_coordinates(coords)), dim=1)
         return features
+
+    def forward(self, coords):
+        keys, weights = self.stencil(coords)
+        return self.interpolate(coords, self.table(keys), weights)
+
+    def regularized_features(self, coords):
+        keys, weights = self.stencil(coords)
+        rows = self.table(keys)
+        # A fixed heavy-tailed prior favors zero and smaller quantized symbols.
+        magnitude = (rows / self.table.scale).abs().log1p().mean()
+        return self.interpolate(coords, rows, weights), magnitude
 
 
 class MixedLevelRows(nn.Module):
@@ -305,6 +315,7 @@ def main(reference):
     parser.add_argument("--fit-minutes", type=float, default=36)
     parser.add_argument("--float-minutes", type=float, default=16)
     parser.add_argument("--quantization-ramp", type=float, default=0)
+    parser.add_argument("--rate-weight", type=float, default=0)
     parser.add_argument("--resume-grid", type=Path)
     parser.add_argument("--steps", type=int, default=1_000_000)
     parser.add_argument("--scan-every", type=int, default=2000)
@@ -330,6 +341,8 @@ def main(reference):
         and args.float_minutes + args.quantization_ramp < args.fit_minutes
     ) or (not args.float_minutes and not args.resume_grid):
         parser.error("Allocate time for quantized fitting and warm up new grids")
+    if not math.isfinite(args.rate_weight) or args.rate_weight < 0:
+        parser.error("Use a finite nonnegative rate weight")
     if not 0 <= args.coarse_int8 < args.levels or (args.bits == 8 and args.coarse_int8):
         parser.error(
             "Reserve a proper subset of coarse levels at INT8 on a four-bit grid"

@@ -167,8 +167,9 @@ def train_field(model, coords, labels, args, log, checkpoint):
         readout.parameters(), lr=0.00015 if grid.table.quantized else 0.0005, fused=True
     )
     ramp_minutes = getattr(args, "quantization_ramp", 0)
+    rate_weight = getattr(args, "rate_weight", 0)
     started = monotonic()
-    best = (len(labels) + 1, len(labels) + 1)
+    best = (len(labels) + 1, len(labels) + 1, float("inf"))
     for step in range(args.steps + 1):
         elapsed = (monotonic() - started) / 60
         finished = step == args.steps or elapsed >= args.fit_minutes
@@ -185,7 +186,7 @@ def train_field(model, coords, labels, args, log, checkpoint):
             head_optimizer.state.clear()
             weight_optimizer.param_groups[0]["lr"] = 0.0015
             head_optimizer.param_groups[0]["lr"] = 0.00015
-            best = (len(labels) + 1, len(labels) + 1)
+            best = (len(labels) + 1, len(labels) + 1, float("inf"))
         fraction = (
             min(1.0, max(0.0, (elapsed - args.float_minutes) / ramp_minutes))
             if grid.table.quantized and ramp_minutes and not finished
@@ -196,6 +197,11 @@ def train_field(model, coords, labels, args, log, checkpoint):
             gap = margins(model, coords, labels, 16384)
             errors = int((gap <= 0).sum())
             hard = (gap < args.margin).nonzero().flatten()
+            exact = grid.table.quantized and fraction == 1.0 and not len(hard)
+            rows = 0
+            if exact and rate_weight:
+                rows = int(grid.table.int8().ne(0).any(1).sum())
+                log.log({"train/active_quantized_rows": rows}, step)
             log.log(
                 {
                     "train/errors_or_ties": errors,
@@ -207,10 +213,11 @@ def train_field(model, coords, labels, args, log, checkpoint):
                 },
                 step,
             )
-            if fraction == 1.0 and (errors, len(hard)) < best:
-                best = (errors, len(hard))
+            quality = (errors, len(hard), rows)
+            if fraction == 1.0 and quality < best:
+                best = quality
                 torch.save(model.state_dict(), checkpoint)
-            if grid.table.quantized and fraction == 1.0 and not len(hard):
+            if exact and not rate_weight:
                 break
         if finished:
             break
@@ -224,13 +231,20 @@ def train_field(model, coords, labels, args, log, checkpoint):
             )
         weight_optimizer.zero_grad(set_to_none=True)
         head_optimizer.zero_grad(set_to_none=True)
-        logits = model(coords[idx])
+        inputs = coords[idx]
+        if rate_weight and grid.table.quantized:
+            features, rate = grid.regularized_features(inputs)
+            logits = readout(features)
+        else:
+            logits = model(inputs)
         target = labels[idx]
         loss = F.cross_entropy(logits, target)
         if grid.table.quantized:
             loss = (
                 0.1 * loss + F.relu(args.margin - class_margin(logits, target)).mean()
             )
+            if rate_weight:
+                loss = loss + rate_weight * rate
         loss.backward()
         weight_optimizer.step()
         head_optimizer.step()
