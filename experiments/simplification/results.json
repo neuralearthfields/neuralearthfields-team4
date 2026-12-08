@@ -1,0 +1,217 @@
+{
+  "accuracy": {
+    "geographic_holdout_points": 550378,
+    "holdout_nside": 512,
+    "holdout_seed": 2026,
+    "model_seed": 0,
+    "updates": 16000,
+    "trials": [
+      {
+        "trial": "e861b43a2d04",
+        "projection_trial": "3949e0931935",
+        "neighborhood": "3x3",
+        "values_per_pixel": 8,
+        "hidden_layers": 3,
+        "hidden_width": 256,
+        "decoder_parameters": 153355,
+        "geographic_holdout_accuracy": 0.7625540991827435,
+        "starter_public_test_accuracy": 0.7755178907721281,
+        "zip_bytes": 928542107
+      },
+      {
+        "trial": "dade90efaa11",
+        "projection_trial": "frontier-evaluation",
+        "neighborhood": "3x3",
+        "values_per_pixel": 4,
+        "hidden_layers": 3,
+        "hidden_width": 256,
+        "decoder_parameters": 149259,
+        "geographic_holdout_accuracy": 0.7587785122225089,
+        "starter_public_test_accuracy": 0.768361581920904,
+        "zip_bytes": 467301404,
+        "paired_confirmations": [
+          {
+            "reference": "e861b43a2d04",
+            "confirmation_points": 276451,
+            "confirmation_change_pp": -0.35159937927516993,
+            "confirmation_paired_block_bootstrap_95_pp": [
+              -0.4460796987279571,
+              -0.2543617155438474
+            ]
+          }
+        ]
+      },
+      {
+        "trial": "04f130dfafdc",
+        "projection_trial": "3949e0931935",
+        "neighborhood": "3x3",
+        "values_per_pixel": 8,
+        "hidden_layers": 1,
+        "hidden_width": 256,
+        "decoder_parameters": 21771,
+        "geographic_holdout_accuracy": 0.7537492414304351,
+        "starter_public_test_accuracy": 0.75969868173258,
+        "zip_bytes": 928050441,
+        "paired_confirmations": [
+          {
+            "reference": "e861b43a2d04",
+            "confirmation_points": 276451,
+            "confirmation_change_pp": -0.9086601242173117,
+            "confirmation_paired_block_bootstrap_95_pp": [
+              -1.022478421699345,
+              -0.7967487176027996
+            ]
+          }
+        ]
+      },
+      {
+        "trial": "cc2ea504db14",
+        "projection_trial": "57861e0a5da1",
+        "neighborhood": "3x3",
+        "values_per_pixel": 6,
+        "hidden_layers": 3,
+        "hidden_width": 256,
+        "decoder_parameters": 151307,
+        "geographic_holdout_accuracy": 0.7609679165955034,
+        "starter_public_test_accuracy": 0.7717514124293785,
+        "zip_bytes": 687873530,
+        "paired_confirmations": [
+          {
+            "reference": "57861e0a5da1",
+            "confirmation_points": 276451,
+            "confirmation_change_pp": 0.452883151082832,
+            "confirmation_paired_block_bootstrap_95_pp": [
+              0.35235818386754264,
+              0.5575043145325916
+            ]
+          },
+          {
+            "reference": "e861b43a2d04",
+            "confirmation_points": 276451,
+            "confirmation_change_pp": -0.14252073604363882,
+            "confirmation_paired_block_bootstrap_95_pp": [
+              -0.23320022211524585,
+              -0.05260064522453867
+            ]
+          }
+        ]
+      },
+      {
+        "trial": "b8b376c217c0",
+        "projection_trial": "57861e0a5da1",
+        "neighborhood": "3x3",
+        "values_per_pixel": 6,
+        "hidden_layers": 2,
+        "hidden_width": 256,
+        "decoder_parameters": 85515,
+        "geographic_holdout_accuracy": 0.7593290429486643,
+        "starter_public_test_accuracy": 0.7672316384180791,
+        "zip_bytes": 687627767,
+        "paired_confirmations": [
+          {
+            "reference": "cc2ea504db14",
+            "confirmation_points": 276451,
+            "confirmation_change_pp": -0.1692885900213781,
+            "confirmation_paired_block_bootstrap_95_pp": [
+              -0.26270864233207514,
+              -0.07610382288643865
+            ]
+          }
+        ]
+      }
+    ],
+    "center_pixel_control": {
+      "trial": "57861e0a5da1",
+      "values_per_pixel": 6,
+      "hidden_layers": 3,
+      "geographic_holdout_accuracy": 0.7559313780710711,
+      "starter_public_test_accuracy": 0.7653483992467043,
+      "zip_bytes": 687841474
+    },
+    "five_model_reference": {
+      "geographic_holdout_accuracy": 0.7645745287784033,
+      "starter_public_test_accuracy": 0.784557438794727,
+      "source": "best_accuracy/candidate.json"
+    },
+    "default_trial": "cc2ea504db14",
+    "stored_projection": {
+      "file": "modis6_projection.npz",
+      "source_trial": "57861e0a5da1",
+      "sha256": "2f305804e5d5e8af4741bfc5596356c035b930b64d76b39406aa5e93594b593c",
+      "encoded_center_pixels_verified": 550378
+    },
+    "prediction_explanation": {
+      "longitude_latitude": [
+        -79.52970123291016,
+        82.74828338623047
+      ],
+      "prediction": "Bare / sparse",
+      "runner_up": "Snow / ice",
+      "reference": "Mean features of the first 4096 training points in seed-0 shuffled order.",
+      "reference_margin": 4.867974758148193,
+      "group_contributions_to_margin": {
+        "geographic position": -3.757618270317713,
+        "center pixel": 1.516003809372584,
+        "interpolated imagery": -0.5955033024152121,
+        "neighborhood mean": -1.2353070676326752,
+        "neighborhood variation": 0.08549027641614276,
+        "position within pixel": -0.03628789186477661
+      },
+      "prediction_margin": 0.844752311706543,
+      "trial": "cc2ea504db14",
+      "coordinate_source": "First row of the fixed geographic holdout."
+    }
+  },
+  "efficiency": {
+    "worldcover_grid_points": 5504940,
+    "seed": 73,
+    "metric": "errors squared plus stored ONNX values",
+    "trials": [
+      {
+        "trial": "46802eedb9c3",
+        "method": "Progressive rounding and two trimming passes",
+        "stored_onnx_values": 3707908,
+        "score": 3707908,
+        "errors_by_provider": {
+          "CUDAExecutionProvider": 0,
+          "CPUExecutionProvider": 0
+        },
+        "zip_bytes": 2394893
+      },
+      {
+        "trial": "58bdf9dc82b4",
+        "method": "Progressive rounding",
+        "stored_onnx_values": 3838831,
+        "score": 3838831,
+        "errors_by_provider": {
+          "CUDAExecutionProvider": 0,
+          "CPUExecutionProvider": 0
+        },
+        "zip_bytes": 2451220
+      },
+      {
+        "trial": "d21e64f4cbef",
+        "method": "Skip rounding",
+        "stored_onnx_values": 3995186,
+        "score": 3995186,
+        "errors_by_provider": {
+          "CUDAExecutionProvider": 0,
+          "CPUExecutionProvider": 0
+        },
+        "zip_bytes": 2699005
+      },
+      {
+        "trial": "023b2d8100d2",
+        "method": "Round each table once",
+        "stored_onnx_values": 3815662,
+        "score": 3815662,
+        "errors_by_provider": {
+          "CUDAExecutionProvider": 0,
+          "CPUExecutionProvider": 0
+        },
+        "zip_bytes": 2456568
+      }
+    ],
+    "default_trial": "023b2d8100d2"
+  }
+}
