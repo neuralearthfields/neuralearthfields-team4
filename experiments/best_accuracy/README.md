@@ -13,3 +13,13 @@ unzip submission.zip
 ```
 
 Archive SHA-256: `be0d907f44f4c221412bbd44bb2bd3ce6d510f7601dba999aec0dd7f89c92d56`.
+
+## Train and score
+
+Run the [standalone experiment](../best_accuracy.py) from the repository root on a CUDA machine with Python 3.12 and `uv`. It trains four regional models and the multiscale MODIS classifier, blends their probabilities, tiles the imagery lookup and scores the exported model on both evaluation sets.
+
+```sh
+uv run experiments/best_accuracy.py --data data --imagery data/modis --output outputs/best_accuracy
+```
+
+The script downloads missing WorldCover parquet files and uses `curl` to fetch the 2021 zoom-5 NASA GIBS mosaics. On Marvin, pass `--imagery outputs/marvin/interpolator-reproduction/imagery` to use the existing cache. The output includes `submission.zip`, the ONNX graph and external weights, the run configuration and local scores.

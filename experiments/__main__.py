@@ -11,6 +11,12 @@ def main():
         submissions_main(sys.argv[2:], default_output=root.parent / "outputs")
         return
 
+    if sys.argv[1:2] in (["best_accuracy"], ["best_efficiency"]):
+        from importlib import import_module
+
+        import_module(f".{sys.argv[1]}", __package__).main(sys.argv[2:])
+        return
+
     trials = sorted(
         path.stem
         for path in root.glob("*.py")
