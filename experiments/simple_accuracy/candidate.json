@@ -1,0 +1,109 @@
+{
+  "trial": "c451b1e82b16",
+  "archive_sha256": "0f294003c961ab3038274c4ae01233eeecad2a26f070f4990b8bf31b96f798f4",
+  "archive_bytes": 5704065,
+  "training_inputs": [
+    "longitude",
+    "latitude",
+    "WorldCover training labels"
+  ],
+  "model_inputs": [
+    "coords"
+  ],
+  "initializers": {
+    "1.0.weight": [
+      820,
+      75
+    ],
+    "1.0.bias": [
+      820
+    ],
+    "1.2.weight": [
+      820,
+      820
+    ],
+    "1.2.bias": [
+      820
+    ],
+    "1.4.weight": [
+      820,
+      820
+    ],
+    "1.4.bias": [
+      820
+    ],
+    "1.6.weight": [
+      11,
+      820
+    ],
+    "1.6.bias": [
+      11
+    ],
+    "0.frequencies": [
+      12
+    ],
+    "val_1": [],
+    "val_2": [
+      1
+    ],
+    "val_3": [
+      1
+    ],
+    "val_4": [
+      1
+    ],
+    "val_8": [
+      1
+    ],
+    "val_25": [
+      2
+    ]
+  },
+  "pool_scores": {
+    "final/P": 1417810,
+    "final/E": 1603934,
+    "final/S": 2572605694166,
+    "final/acc_full": 0.7086373330136204,
+    "final/size_mb": 5.704065,
+    "final/S_space_zip": 2572604276361.704,
+    "final/acc_heldout": 0.697457020447765,
+    "final/acc_public_test": 0.7111111111111111
+  },
+  "holdout": {
+    "correct": 383864,
+    "count": 550378,
+    "accuracy": 0.6974552035146754,
+    "provider": "CPUExecutionProvider"
+  },
+  "public_test": {
+    "correct": 1888,
+    "count": 2655,
+    "accuracy": 0.7111111111111111,
+    "provider": "CPUExecutionProvider"
+  },
+  "training_revision": "6ef1a9d6bdfbc412e3c14cd38b45d9e074e580fd3a88bb7505233503974554f8",
+  "training_arguments": [
+    "--model",
+    "fourier",
+    "--width",
+    "820",
+    "--depth",
+    "3",
+    "--bands",
+    "12",
+    "--steps",
+    "20000",
+    "--learning-rate",
+    "0.005",
+    "--seed",
+    "0",
+    "--fixed-checkpoint",
+    "--report-every",
+    "2000",
+    "--schedule",
+    "cosine"
+  ],
+  "seed": 0,
+  "geographic_holdout_nside": 512,
+  "geographic_split_seed": 2026
+}

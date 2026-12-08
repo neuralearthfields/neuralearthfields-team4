@@ -131,9 +131,8 @@
     "five_model_reference": {
       "geographic_holdout_accuracy": 0.7645745287784033,
       "starter_public_test_accuracy": 0.784557438794727,
-      "source": "best_accuracy/candidate.json"
+      "source": "historical_imagery_blend/candidate.json"
     },
-    "default_trial": "cc2ea504db14",
     "stored_projection": {
       "file": "modis6_projection.npz",
       "source_trial": "57861e0a5da1",
@@ -160,7 +159,9 @@
       "prediction_margin": 0.844752311706543,
       "trial": "cc2ea504db14",
       "coordinate_source": "First row of the fixed geographic holdout."
-    }
+    },
+    "historical_default_trial": "cc2ea504db14",
+    "status": "Historical MODIS lookup experiments. The coordinate-only learned models are recorded in ../best_accuracy and ../simple_accuracy."
   },
   "efficiency": {
     "worldcover_grid_points": 5504940,

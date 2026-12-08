@@ -1,37 +1,146 @@
 {
-  "artifact": "submission.zip",
-  "trained_on_full_grid": false,
-  "holdout_trial_ids": [
-    "29df7e159910",
-    "5b3d81abfc72",
-    "3e751c9bc3cb",
-    "081063039e0f",
-    "27fb265f5a03"
+  "trial": "d0e0c7910a77",
+  "archive_sha256": "318d2d82b6b9bb9b3506aed353f6ba649a8759996d0830678e066896cf10c1b8",
+  "archive_bytes": 2373214,
+  "training_inputs": [
+    "longitude",
+    "latitude",
+    "WorldCover training labels"
   ],
-  "weights": [
-    0.8,
-    0.05625,
-    0.05625,
-    0.0375,
-    0.05
+  "model_inputs": [
+    "coords"
   ],
-  "training_description": "Fit on the training blocks. Architecture and mixture weight were selected on geographic selection blocks and evaluated on separate confirmation blocks.",
-  "submission_description": "Coordinate-only MODIS neighborhood classifier blended with regional coordinate models. The classifier reads eight quantized satellite features per pixel and summarizes neighboring imagery at strides of one, three and nine pixels. The same lookup bytes are stored in channel-first 16 by 16 tiles.",
-  "scores": {
-    "code_revision": "local blend script SHA-256 1027cd696214e8d97ff9fcb336258088f6ab704fb2536af03ad68ebe56580373",
-    "evaluation_provider": "CPUExecutionProvider",
-    "source_revisions": [
-      "648765d55d36ff08e324c11e3d2005bef57c5a105574dc4db230c86c5b3ef119",
-      "3d7a1657cb9b7be9e2311bd9c2ad0994fb49569fa674a536afc3a8fa7ac80190",
-      "3d7a1657cb9b7be9e2311bd9c2ad0994fb49569fa674a536afc3a8fa7ac80190",
-      "3d7a1657cb9b7be9e2311bd9c2ad0994fb49569fa674a536afc3a8fa7ac80190",
-      "190e7ee2e452bd785e1823fc37abd0961dfe466efe1d0cd5abfeccc502be5d9d"
+  "initializers": {
+    "0.grid.table.weight": [
+      261992,
+      2
     ],
-    "metrics": {
-      "final/acc_heldout": 0.7645745287784033,
-      "final/acc_public_test": 0.784557438794727
-    },
-    "packing_revision": "2eb5c747da6523ad6d59751118c4b8a3717b19f64588072461d5c4cd9368582e"
+    "1.0.weight": [
+      192,
+      55
+    ],
+    "1.0.bias": [
+      192
+    ],
+    "1.2.weight": [
+      192,
+      192
+    ],
+    "1.2.bias": [
+      192
+    ],
+    "1.4.weight": [
+      11,
+      192
+    ],
+    "1.4.bias": [
+      11
+    ],
+    "0.grid.offsets": [
+      1,
+      8,
+      1
+    ],
+    "0.grid.corners": [
+      8,
+      3
+    ],
+    "0.grid.primes": [
+      3
+    ],
+    "0.fourier.frequencies": [
+      6
+    ],
+    "scalar_tensor_default": [],
+    "convert_element_type_default": [
+      1,
+      8,
+      1
+    ],
+    "_to_copy_1": [
+      8,
+      3
+    ],
+    "val_1": [],
+    "val_2": [
+      1
+    ],
+    "val_3": [
+      1
+    ],
+    "val_4": [
+      1
+    ],
+    "val_8": [
+      1
+    ],
+    "val_73": [
+      2
+    ],
+    "val_40": [],
+    "val_64": [
+      1
+    ],
+    "val_67": [],
+    "val_75": [
+      2
+    ]
   },
-  "verified_identical_output_rows": 550383
+  "pool_scores": {
+    "final/P": 574001,
+    "final/E": 1495223,
+    "final/S": 2235692393730,
+    "final/acc_full": 0.7283852321732844,
+    "final/size_mb": 2.373214,
+    "final/S_space_zip": 2235691819731.373,
+    "final/acc_heldout": 0.7104626275032795,
+    "final/acc_public_test": 0.728060263653484
+  },
+  "holdout": {
+    "correct": 391023,
+    "count": 550378,
+    "accuracy": 0.7104626275032796,
+    "provider": "CPUExecutionProvider"
+  },
+  "public_test": {
+    "correct": 1933,
+    "count": 2655,
+    "accuracy": 0.728060263653484,
+    "provider": "CPUExecutionProvider"
+  },
+  "training_revision": "db7d41ef1e68311f664f48f829fe27344980ca1c46e5a0f97bbc105a645b52fb",
+  "training_arguments": [
+    "--model",
+    "hybrid",
+    "--space",
+    "xyz",
+    "--min-resolution",
+    "8",
+    "--max-resolution",
+    "512",
+    "--levels",
+    "8",
+    "--bands",
+    "6",
+    "--depth",
+    "2",
+    "--width",
+    "192",
+    "--steps",
+    "20000",
+    "--batch-size",
+    "8192",
+    "--learning-rate",
+    "0.001",
+    "--schedule",
+    "cosine",
+    "--report-every",
+    "2000",
+    "--fixed-checkpoint",
+    "--seed",
+    "0"
+  ],
+  "seed": 0,
+  "geographic_holdout_nside": 512,
+  "geographic_split_seed": 2026
 }
