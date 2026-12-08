@@ -1,0 +1,37 @@
+{
+  "artifact": "submission.zip",
+  "trained_on_full_grid": false,
+  "holdout_trial_ids": [
+    "29df7e159910",
+    "5b3d81abfc72",
+    "3e751c9bc3cb",
+    "081063039e0f",
+    "27fb265f5a03"
+  ],
+  "weights": [
+    0.8,
+    0.05625,
+    0.05625,
+    0.0375,
+    0.05
+  ],
+  "training_description": "Fit on the training blocks. Architecture and mixture weight were selected on geographic selection blocks and evaluated on separate confirmation blocks.",
+  "submission_description": "Coordinate-only MODIS neighborhood classifier blended with regional coordinate models. The classifier reads eight quantized satellite features per pixel and summarizes neighboring imagery at strides of one, three and nine pixels. The same lookup bytes are stored in channel-first 16 by 16 tiles.",
+  "scores": {
+    "code_revision": "local blend script SHA-256 1027cd696214e8d97ff9fcb336258088f6ab704fb2536af03ad68ebe56580373",
+    "evaluation_provider": "CPUExecutionProvider",
+    "source_revisions": [
+      "648765d55d36ff08e324c11e3d2005bef57c5a105574dc4db230c86c5b3ef119",
+      "3d7a1657cb9b7be9e2311bd9c2ad0994fb49569fa674a536afc3a8fa7ac80190",
+      "3d7a1657cb9b7be9e2311bd9c2ad0994fb49569fa674a536afc3a8fa7ac80190",
+      "3d7a1657cb9b7be9e2311bd9c2ad0994fb49569fa674a536afc3a8fa7ac80190",
+      "190e7ee2e452bd785e1823fc37abd0961dfe466efe1d0cd5abfeccc502be5d9d"
+    ],
+    "metrics": {
+      "final/acc_heldout": 0.7645745287784033,
+      "final/acc_public_test": 0.784557438794727
+    },
+    "packing_revision": "2eb5c747da6523ad6d59751118c4b8a3717b19f64588072461d5c4cd9368582e"
+  },
+  "verified_identical_output_rows": 550383
+}

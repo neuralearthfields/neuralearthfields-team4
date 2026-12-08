@@ -1,0 +1,13 @@
+{
+  "name": "modis-multiscale-neighborhood-r2",
+  "submission_id": "f18de331-058a-4b65-8fc0-a54666f5256d",
+  "status": "SUCCESS",
+  "sha256": "be0d907f44f4c221412bbd44bb2bd3ce6d510f7601dba999aec0dd7f89c92d56",
+  "score": {
+    "efficiency": 1563665218115.7334,
+    "interpolator": 0.7659500638002552,
+    "size_mb": 959.733312,
+    "errors": 1250466,
+    "stored_values": 1731565144
+  }
+}

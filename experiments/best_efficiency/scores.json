@@ -1,0 +1,17 @@
+{
+  "metrics": {
+    "final/P": 3707908,
+    "final/E": 0,
+    "final/S": 3707908,
+    "final/acc_full": 1.0,
+    "final/size_mb": 2.394893,
+    "final/S_space_zip": 2.394893,
+    "final/acc_public_test": 0.6644067796610169
+  },
+  "code_revision": "2c8c9797926b76b54ceed4e2fc9090a53ec69a12",
+  "verification": {
+    "CUDAExecutionProvider": 0,
+    "CPUExecutionProvider": 0
+  },
+  "verified_exact_fit_below_limit": true
+}
